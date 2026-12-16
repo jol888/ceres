@@ -81,7 +81,7 @@ object AppGraph {
             )
         }
         cache = CacheManager(appScope, books)
-        importer = LocalImporter(context.applicationContext, books, db, library, settings)
+        importer = LocalImporter(context.applicationContext, books, db, library)
         webDav = WebDavSync(books, sources, settings, library)
         books.ensureLocalBlob = ensure@{ book ->
             val hash = localHashOf(book.bookUrl) ?: return@ensure

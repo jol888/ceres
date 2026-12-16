@@ -1,6 +1,8 @@
 package app.ceres.reader.data
 
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class LocalImporterTest {
@@ -11,8 +13,9 @@ class LocalImporterTest {
         assertEquals("测试", p.title)
         assertEquals(listOf("前言", "第一章 开始", "第二章 继续", "第三卷"), p.chapters.map { it.first })
         assertEquals(listOf("书名简介"), p.chapters[0].second)
-        assertEquals(listOf("段一", "段二"), p.chapters[1].second)
-        assertEquals(listOf("段三"), p.chapters[2].second)
+        // Original file keeps line indentation / trailing spaces; ranges are not re-trimmed bodies.
+        assertEquals(listOf("　　段一", "段二  "), p.chapters[1].second)
+        assertEquals(listOf("\u3000\u3000段三"), p.chapters[2].second)
         assertEquals(1, p.chapters[3].second.size)
     }
 
@@ -50,5 +53,19 @@ class LocalImporterTest {
         assertEquals(listOf("第一章 甲", "第二章 乙"), bad.chapters.map { it.first })
         assertEquals(true, LocalImporter.isValidChapterRegex(""))
         assertEquals(false, LocalImporter.isValidChapterRegex("[unclosed"))
+    }
+
+    @Test
+    fun indexTxtKeepsOneContinuousFileNotReassembledChapters() {
+        val raw = "前言字\n第一章 甲\n段一\n段二\n第二章 乙\n段三\n"
+        val indexed = LocalImporter.indexTxt(raw.toByteArray(), "t.txt")
+        assertArrayEquals(raw.toByteArray(Charsets.UTF_8), indexed.bytes)
+        assertEquals(listOf("前言", "第一章 甲", "第二章 乙"), indexed.spans.map { it.title })
+        val body1 = String(indexed.bytes, indexed.spans[1].start.toInt(), indexed.spans[1].length, Charsets.UTF_8)
+        assertTrue(body1.contains("段一"))
+        assertTrue(body1.contains("段二"))
+        // Re-cutting with another pattern must not alter the stored file bytes.
+        val again = LocalImporter.indexTxt(indexed.bytes, "t.txt", "^第.+章.*")
+        assertArrayEquals(indexed.bytes, again.bytes)
     }
 }

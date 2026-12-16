@@ -8,6 +8,7 @@ import app.ceres.reader.data.model.BookChapter
 import app.ceres.reader.data.model.LOCAL_ORIGIN
 import app.ceres.reader.library.BookCard
 import app.ceres.reader.library.LibraryStore
+import app.ceres.reader.library.LocalSpan
 import app.ceres.reader.library.Op
 import app.ceres.reader.library.Ops
 import app.ceres.reader.util.htmlToParagraphs
@@ -27,7 +28,6 @@ class LocalImporter(
     private val books: BookRepository,
     private val db: AppDatabase,
     private val library: LibraryStore,
-    private val settings: Settings,
 ) {
 
     data class Parsed(val title: String, val author: String, val chapters: List<Pair<String, List<String>>>)
@@ -36,21 +36,62 @@ class LocalImporter(
         val name = displayName(uri)
         val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
             ?: error("无法读取文件")
-        val parsed = if (name.endsWith(".epub", true)) {
-            parseEpub(bytes, name)
-        } else {
-            parseTxt(bytes, name, settings.reader.value.txtChapterRegex)
-        }
-        require(parsed.chapters.isNotEmpty()) { "没有解析到内容" }
-        val written = LocalContent.write(parsed.chapters)
-        val hash = sha256(written.bytes)
-        val id = localBookId(hash)
         val now = System.currentTimeMillis()
+        if (name.endsWith(".epub", true)) {
+            val parsed = parseEpub(bytes, name)
+            require(parsed.chapters.isNotEmpty()) { "没有解析到内容" }
+            val written = LocalContent.write(parsed.chapters)
+            return@withContext introduce(written.bytes, written.spans, parsed.title, parsed.author, now)
+        }
+        val indexed = indexTxt(bytes, name, null)
+        require(indexed.spans.isNotEmpty()) { "没有解析到内容" }
+        introduce(indexed.bytes, indexed.spans, indexed.title, "", now)
+    }
+
+    /**
+     * Re-cut chapters of an existing local TXT using [pattern] (blank = built-in).
+     * Does not change the content file or its hash — only the chapter table and a per-book variable.
+     */
+    suspend fun resplit(bookUrl: String, pattern: String): Book = withContext(Dispatchers.IO) {
+        val book = books.get(bookUrl) ?: error("书不存在")
+        require(book.isLocal) { "只有本地书可以重切章节" }
+        val hash = localHashOf(bookUrl) ?: error("本地书身份无效")
+        val file = library.contentFileForHash(hash)
+        require(file.isFile) { "正文文件不存在" }
+        val indexed = indexTxt(file.readBytes(), "${book.name}.txt", pattern)
+        require(indexed.spans.isNotEmpty()) { "没有解析到章节" }
+        val rows = indexed.spans.map {
+            BookChapter(
+                bookUrl = bookUrl,
+                index = it.index,
+                url = "local:${it.start}+${it.length}",
+                title = it.title,
+            )
+        }
+        db.chapterDao().replace(bookUrl, rows)
+        val trimmed = pattern.trim()
+        book.putVariable(VAR_TXT_CHAPTER_REGEX, trimmed.ifEmpty { null })
+        book.totalChapterNum = rows.size
+        book.latestChapterTitle = rows.lastOrNull()?.title
+        book.durChapterIndex = book.durChapterIndex.coerceIn(0, (rows.size - 1).coerceAtLeast(0))
+        books.save(book)
+        book
+    }
+
+    private suspend fun introduce(
+        fileBytes: ByteArray,
+        spans: List<LocalSpan>,
+        title: String,
+        author: String,
+        now: Long,
+    ): Book {
+        val hash = sha256(fileBytes)
+        val id = localBookId(hash)
         library.contentFileForHash(hash).apply {
             parentFile?.mkdirs()
-            writeBytes(written.bytes)
+            writeBytes(fileBytes)
         }
-        val chapterRows = written.spans.map {
+        val chapterRows = spans.map {
             BookChapter(
                 bookUrl = id,
                 index = it.index,
@@ -63,27 +104,27 @@ class LocalImporter(
             id = id,
             origin = LOCAL_ORIGIN,
             originName = "本地",
-            name = parsed.title,
-            author = parsed.author,
-            totalChapterNum = parsed.chapters.size,
-            latestChapterTitle = parsed.chapters.last().first,
+            name = title,
+            author = author,
+            totalChapterNum = spans.size,
+            latestChapterTitle = spans.last().title,
             addTime = now,
         )
         val conflict = library.append(
-            Op(time = now, type = Ops.INTRODUCE, card = card, chapters = written.spans),
+            Op(time = now, type = Ops.INTRODUCE, card = card, chapters = spans),
         )
         if (conflict != null) error(conflict.reason)
-        books.get(id) ?: Book(
+        return books.get(id) ?: Book(
             bookUrl = id,
             origin = LOCAL_ORIGIN,
             originName = "本地",
-            name = parsed.title,
-            author = parsed.author,
+            name = title,
+            author = author,
             inShelf = true,
             onDesk = true,
             deskEnteredAt = now,
-            totalChapterNum = parsed.chapters.size,
-            latestChapterTitle = parsed.chapters.last().first,
+            totalChapterNum = spans.size,
+            latestChapterTitle = spans.last().title,
             addTime = now,
         )
     }
@@ -96,12 +137,17 @@ class LocalImporter(
     }
 
     companion object {
+        const val VAR_TXT_CHAPTER_REGEX = "txtChapterRegex"
+
         /** Built-in heading pattern used when the setting is blank. */
         const val DEFAULT_CHAPTER_REGEX =
             "((第[0-9零〇一二两三四五六七八九十百千万]+[章节回卷集部篇])|序章|序言|楔子|引子|番外|尾声|后记|Chapter\\s*\\d+).{0,40}"
 
         private val CHAPTER = Regex(DEFAULT_CHAPTER_REGEX)
         private const val MAX_HEADING = 60
+        private const val CHUNK_CHARS = 6000
+
+        data class IndexedTxt(val title: String, val bytes: ByteArray, val spans: List<LocalSpan>)
 
         fun decodeText(bytes: ByteArray): String {
             val utf8 = Charsets.UTF_8.newDecoder()
@@ -130,15 +176,36 @@ class LocalImporter(
 
         private fun blank(c: Char) = c.isWhitespace() || c == '\u3000' || c == '\u00A0'
 
-        /** One pass over the lines: trimmed non-empty lines, split into sections at chapter headings. */
-        fun parseTxt(bytes: ByteArray, fileName: String, chapterPattern: String? = null): Parsed {
+        /**
+         * One continuous UTF-8 text file (decoded original). Chapters are byte ranges only —
+         * the file is never reassembled from chapter bodies.
+         */
+        fun indexTxt(bytes: ByteArray, fileName: String, chapterPattern: String? = null): IndexedTxt {
             var text = decodeText(bytes)
-            if (text.indexOf('\n') < 0) text = text.replace('\r', '\n')
+            // One continuous file: normalize newlines, do not reassemble from chapter bodies.
+            text = text.replace("\r\n", "\n").replace('\r', '\n')
             val title = fileName.substringBeforeLast('.').substringBefore("作者").trim('《', '》', ' ')
+            val fileBytes = text.toByteArray(Charsets.UTF_8)
+            val spans = splitTxtSpans(text, fileBytes, chapterPattern)
+            return IndexedTxt(title.ifBlank { "未命名" }, fileBytes, spans)
+        }
+
+        /** Test helper: chapter titles and paragraph lists derived from [indexTxt] ranges. */
+        fun parseTxt(bytes: ByteArray, fileName: String, chapterPattern: String? = null): Parsed {
+            val indexed = indexTxt(bytes, fileName, chapterPattern)
+            val chapters = indexed.spans.map { sp ->
+                val body = String(indexed.bytes, sp.start.toInt(), sp.length, Charsets.UTF_8)
+                sp.title to body.split('\n').filter { it.isNotEmpty() }
+            }
+            return Parsed(indexed.title, "", chapters)
+        }
+
+        private fun splitTxtSpans(text: String, fileBytes: ByteArray, chapterPattern: String?): List<LocalSpan> {
             val heading = chapterRegex(chapterPattern)
-            val sections = ArrayList<Pair<String?, ArrayList<String>>>()
-            var cur = ArrayList<String>()
-            sections.add(null to cur)
+            data class Seg(val title: String?, val bodyStart: Int, val bodyEnd: Int)
+            val segs = ArrayList<Seg>()
+            var sectionTitle: String? = null
+            var bodyStart = 0
             var headings = 0
             var i = 0
             val n = text.length
@@ -152,36 +219,72 @@ class LocalImporter(
                 if (e > s) {
                     val line = text.substring(s, e)
                     if (e - s <= MAX_HEADING && heading.matches(line)) {
+                        segs += Seg(sectionTitle, bodyStart, i)
                         headings++
-                        cur = ArrayList()
-                        sections.add(line to cur)
-                    } else {
-                        cur.add(line)
+                        sectionTitle = line
+                        bodyStart = if (j < n) j + 1 else n
                     }
                 }
                 i = j + 1
             }
-            val chapters = ArrayList<Pair<String, List<String>>>()
+            segs += Seg(sectionTitle, bodyStart, n)
+
+            val charToByte = charToByteOffsets(text, fileBytes)
+            fun spanOf(index: Int, title: String, from: Int, to: Int): LocalSpan {
+                val a = from.coerceIn(0, n)
+                val b = to.coerceIn(a, n)
+                val start = charToByte[a].toLong()
+                val length = charToByte[b] - charToByte[a]
+                return LocalSpan(index, title, start, length)
+            }
+
+            val raw = ArrayList<LocalSpan>()
             if (headings >= 2) {
-                sections.forEach { (heading, body) ->
-                    if (heading == null) {
-                        if (body.isNotEmpty()) chapters.add("前言" to body)
-                    } else chapters.add(heading to body)
+                segs.forEach { seg ->
+                    val chTitle = seg.title ?: "前言"
+                    if (seg.title == null && seg.bodyStart >= seg.bodyEnd) return@forEach
+                    raw += spanOf(raw.size, chTitle, seg.bodyStart, seg.bodyEnd)
                 }
             } else {
-                var buf = ArrayList<String>()
-                var size = 0
-                for ((heading, body) in sections) {
-                    for (p in listOfNotNull(heading) + body) {
-                        buf.add(p); size += p.length
-                        if (size > 6000) {
-                            chapters.add("第 ${chapters.size + 1} 部分" to buf); buf = ArrayList(); size = 0
-                        }
+                var start = 0
+                while (start < n) {
+                    var end = minOf(start + CHUNK_CHARS, n)
+                    if (end < n) {
+                        val nl = text.lastIndexOf('\n', end - 1)
+                        if (nl >= start) end = nl + 1
                     }
+                    raw += spanOf(raw.size, "第 ${raw.size + 1} 部分", start, end)
+                    start = end
                 }
-                if (buf.isNotEmpty()) chapters.add("第 ${chapters.size + 1} 部分" to buf)
             }
-            return Parsed(title.ifBlank { "未命名" }, "", chapters.filter { it.second.isNotEmpty() || chapters.size == 1 })
+            val kept = raw.filter { it.length > 0 || raw.size == 1 }
+            return kept.mapIndexed { i, sp -> sp.copy(index = i) }
+        }
+
+        /** Byte offset in [fileBytes] for each character index in [text] (same UTF-8 encoding). */
+        private fun charToByteOffsets(text: String, fileBytes: ByteArray): IntArray {
+            val out = IntArray(text.length + 1)
+            var bi = 0
+            var ci = 0
+            while (ci < text.length) {
+                out[ci] = bi
+                val cp = text.codePointAt(ci)
+                val nChars = Character.charCount(cp)
+                val nBytes = when {
+                    cp <= 0x7F -> 1
+                    cp <= 0x7FF -> 2
+                    cp <= 0xFFFF -> 3
+                    else -> 4
+                }
+                for (k in 1 until nChars) {
+                    if (ci + k < out.size) out[ci + k] = bi
+                }
+                bi += nBytes
+                ci += nChars
+            }
+            out[text.length] = bi
+            require(bi == fileBytes.size) { "UTF-8 offset map mismatch: $bi != ${fileBytes.size}" }
+            return out
         }
 
         private val EPUB_TEXT = Regex("(?i)\\.(x?html?|opf|ncx|xml)$")

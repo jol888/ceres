@@ -27,11 +27,6 @@ data class ReaderSettings(
     val invertColors: Boolean = false,
     /** Show current time in the reader header. */
     val showClock: Boolean = true,
-    /**
-     * Custom Regex for TXT chapter headings on import. Blank uses the built-in pattern.
-     * Only affects newly imported TXT; already stored content.txt is unchanged.
-     */
-    val txtChapterRegex: String = "",
 )
 
 data class WebDavSettings(
@@ -70,7 +65,6 @@ class Settings(context: Context) {
             keepScreenOn = prefs.getBoolean("keepScreenOn", d.keepScreenOn),
             invertColors = prefs.getBoolean("invertColors", d.invertColors),
             showClock = prefs.getBoolean("showClock", d.showClock),
-            txtChapterRegex = prefs.getString("txtChapterRegex", d.txtChapterRegex).orEmpty(),
         )
     }
 
@@ -103,7 +97,6 @@ class Settings(context: Context) {
             .putBoolean("keepScreenOn", s.keepScreenOn)
             .putBoolean("invertColors", s.invertColors)
             .putBoolean("showClock", s.showClock)
-            .putString("txtChapterRegex", s.txtChapterRegex)
             .apply()
         _reader.value = s
     }

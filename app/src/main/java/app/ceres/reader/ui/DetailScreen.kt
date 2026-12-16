@@ -1,5 +1,6 @@
 package app.ceres.reader.ui
 
+import android.widget.Toast
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -10,8 +11,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -19,12 +23,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.compose.viewModel
 import app.ceres.reader.AppGraph
+import app.ceres.reader.data.LocalImporter
 import app.ceres.reader.data.model.Book
 import app.ceres.reader.data.model.BookChapter
 import app.ceres.reader.data.model.bookStats
@@ -98,6 +104,14 @@ class DetailViewModel(private val bookUrl: String) : ViewModel() {
         reload()
         return conflict == null
     }
+
+    /** Re-cut local TXT chapters; content file and hash stay unchanged. */
+    suspend fun resplitChapters(pattern: String): Result<Int> = runCatching {
+        val book = AppGraph.importer.resplit(bookUrl, pattern)
+        val chapters = AppGraph.books.chapters(bookUrl)
+        state.value = DetailState(book, chapters)
+        chapters.size
+    }
 }
 
 @Composable
@@ -111,7 +125,9 @@ fun DetailScreen(
     val state by vm.state.collectAsState()
     val book = state.book
     var showAllIntro by remember { mutableStateOf(false) }
+    var resplitOpen by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
 
     Screen(title = book?.name ?: "详情", onBack = onBack, actions = {
         if (book != null && !book.isLocal) Action("刷新") { vm.refresh() }
@@ -198,6 +214,13 @@ fun DetailScreen(
                     }
                 }
             }
+            if (book.isLocal) {
+                item {
+                    Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
+                        InkButton("重切章节") { resplitOpen = true }
+                    }
+                }
+            }
             book.intro?.takeIf { it.isNotBlank() }?.let { intro ->
                 item {
                     Text(
@@ -239,4 +262,66 @@ fun DetailScreen(
             }
         }
     }
+
+    if (resplitOpen && book != null) {
+        ResplitDialog(
+            initial = book.getVariable(LocalImporter.VAR_TXT_CHAPTER_REGEX),
+            onDismiss = { resplitOpen = false },
+            onConfirm = { pattern ->
+                resplitOpen = false
+                scope.launch {
+                    vm.resplitChapters(pattern)
+                        .onSuccess { n ->
+                            Toast.makeText(context, "已重切为 $n 章", Toast.LENGTH_SHORT).show()
+                        }
+                        .onFailure { e ->
+                            Toast.makeText(context, e.message ?: "重切失败", Toast.LENGTH_SHORT).show()
+                        }
+                }
+            },
+        )
+    }
+}
+
+@Composable
+private fun ResplitDialog(initial: String, onDismiss: () -> Unit, onConfirm: (String) -> Unit) {
+    var text by remember { mutableStateOf(initial) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("重切章节") },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    label = { Text("章节标题正则") },
+                    placeholder = { Text(LocalImporter.DEFAULT_CHAPTER_REGEX) },
+                    supportingText = {
+                        Text(
+                            when {
+                                text.isBlank() -> "留空用内置规则。只改这一本的目录，不改正文文件。"
+                                !LocalImporter.isValidChapterRegex(text) -> "正则无效"
+                                else -> "整行匹配；标题最长 60 字。"
+                            },
+                        )
+                    },
+                    isError = text.isNotBlank() && !LocalImporter.isValidChapterRegex(text),
+                    minLines = 2,
+                    maxLines = 4,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    if (LocalImporter.isValidChapterRegex(text)) onConfirm(text.trim())
+                },
+                enabled = LocalImporter.isValidChapterRegex(text),
+            ) { Text("重切") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) { Text("取消") }
+        },
+    )
 }

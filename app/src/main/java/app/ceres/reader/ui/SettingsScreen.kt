@@ -35,7 +35,6 @@ import app.ceres.reader.AppGraph
 import app.ceres.reader.BuildConfig
 import app.ceres.reader.data.AppRelease
 import app.ceres.reader.data.AppUpdate
-import app.ceres.reader.data.LocalImporter
 import app.ceres.reader.data.UpdateCheck
 import app.ceres.reader.source.fanqie.FanqieClient
 import java.text.SimpleDateFormat
@@ -173,43 +172,6 @@ fun SettingsScreen(onBack: () -> Unit, openTransfer: () -> Unit) {
             }
             SwitchRow("单手模式", s.tapLeftNext, "点击左侧区域也翻到下一页") { v -> update { it.copy(tapLeftNext = v) } }
             SwitchRow("阅读时保持亮屏", s.keepScreenOn) { v -> update { it.copy(keepScreenOn = v) } }
-            RowDivider()
-
-            Text("本地导入", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 16.dp))
-            var chapterRegexDraft by remember(s.txtChapterRegex) { mutableStateOf(s.txtChapterRegex) }
-            OutlinedTextField(
-                value = chapterRegexDraft,
-                onValueChange = { chapterRegexDraft = it },
-                label = { Text("TXT 章节正则") },
-                placeholder = { Text(LocalImporter.DEFAULT_CHAPTER_REGEX) },
-                supportingText = {
-                    Text(
-                        if (chapterRegexDraft.isBlank()) "留空则用内置规则。只影响新导入的 TXT，不改已入库的书。"
-                        else if (LocalImporter.isValidChapterRegex(chapterRegexDraft)) "整行匹配；标题最长 60 字。"
-                        else "正则无效，保存时不会写入。",
-                    )
-                },
-                isError = chapterRegexDraft.isNotBlank() && !LocalImporter.isValidChapterRegex(chapterRegexDraft),
-                minLines = 2,
-                maxLines = 4,
-                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
-            )
-            Row(Modifier.fillMaxWidth().padding(top = 4.dp)) {
-                InkButton("保存", Modifier.padding(end = 8.dp)) {
-                    val draft = chapterRegexDraft.trim()
-                    if (!LocalImporter.isValidChapterRegex(draft)) {
-                        Toast.makeText(context, "正则无效", Toast.LENGTH_SHORT).show()
-                    } else {
-                        update { it.copy(txtChapterRegex = draft) }
-                        Toast.makeText(context, if (draft.isEmpty()) "已恢复内置规则" else "已保存", Toast.LENGTH_SHORT).show()
-                    }
-                }
-                InkButton("恢复默认") {
-                    chapterRegexDraft = ""
-                    update { it.copy(txtChapterRegex = "") }
-                    Toast.makeText(context, "已恢复内置规则", Toast.LENGTH_SHORT).show()
-                }
-            }
             RowDivider()
 
             Text("内容", style = MaterialTheme.typography.titleMedium, modifier = Modifier.padding(top = 16.dp))
