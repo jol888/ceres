@@ -2,7 +2,9 @@ package app.ceres.reader
 
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.view.KeyEvent
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -53,15 +55,22 @@ class MainActivity : ComponentActivity() {
 
     private var importLink by mutableStateOf<ImportLink?>(null)
     private var sharedBookId by mutableStateOf<String?>(null)
+    private var sharedFileUri by mutableStateOf<Uri?>(null)
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handleLink(intent)
+        setIntent(intent)
+        handleIncoming(intent)
     }
 
-    private fun handleLink(intent: Intent?) {
-        val data = when (intent?.action) {
-            Intent.ACTION_VIEW -> intent.dataString
+    private fun handleIncoming(intent: Intent?) {
+        if (intent == null) return
+        fileUriFrom(intent)?.let {
+            sharedFileUri = it
+            return
+        }
+        val data = when (intent.action) {
+            Intent.ACTION_VIEW -> intent.dataString?.takeUnless { isHttpOrContentFile(intent.data) }
             Intent.ACTION_SEND -> intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
             else -> null
         } ?: return
@@ -75,10 +84,58 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Prefer a shared/opened local book file over text-link handling. */
+    private fun fileUriFrom(intent: Intent): Uri? {
+        val stream = when (intent.action) {
+            Intent.ACTION_SEND -> streamExtra(intent)
+            Intent.ACTION_VIEW -> intent.data?.takeIf { isReadableFileUri(it) }
+            else -> null
+        } ?: return null
+        return stream.takeIf { looksLikeLocalBook(stream, intent.type) }
+    }
+
+    private fun streamExtra(intent: Intent): Uri? =
+        if (Build.VERSION.SDK_INT >= 33) {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(Intent.EXTRA_STREAM)
+        }
+
+    private fun isReadableFileUri(uri: Uri): Boolean {
+        val scheme = uri.scheme?.lowercase().orEmpty()
+        return scheme == "content" || scheme == "file"
+    }
+
+    private fun isHttpOrContentFile(uri: Uri?): Boolean {
+        if (uri == null) return false
+        val scheme = uri.scheme?.lowercase().orEmpty()
+        return scheme == "content" || scheme == "file"
+    }
+
+    private fun looksLikeLocalBook(uri: Uri, mime: String?): Boolean {
+        val type = mime?.lowercase().orEmpty()
+        if (type in LOCAL_BOOK_MIME || type.startsWith("text/")) return true
+        val name = displayName(uri)?.lowercase().orEmpty()
+        val path = uri.path?.lowercase().orEmpty()
+        return name.endsWith(".txt") || name.endsWith(".epub") ||
+            path.endsWith(".txt") || path.endsWith(".epub") ||
+            path.contains(".txt") || path.contains(".epub")
+    }
+
+    private fun displayName(uri: Uri): String? {
+        if (uri.scheme.equals("content", true)) {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) return c.getString(0)
+            }
+        }
+        return uri.lastPathSegment
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        if (savedInstanceState == null) handleLink(intent)
+        if (savedInstanceState == null) handleIncoming(intent)
         setContent {
             val settings by AppGraph.settings.reader.collectAsState()
             CeresTheme(invert = settings.invertColors) {
@@ -217,7 +274,32 @@ class MainActivity : ComponentActivity() {
                         sharedBookId = null
                     }
                 }
+                sharedFileUri?.let { uri ->
+                    LaunchedEffect(uri) {
+                        val ctx = this@MainActivity
+                        Toast.makeText(ctx, "正在导入本地书…", Toast.LENGTH_SHORT).show()
+                        runCatching { AppGraph.importer.import(uri) }
+                            .onSuccess {
+                                Toast.makeText(ctx, "已导入《${it.name}》", Toast.LENGTH_SHORT).show()
+                                reader(it.bookUrl)
+                            }
+                            .onFailure {
+                                Toast.makeText(ctx, "导入失败：${it.message}", Toast.LENGTH_LONG).show()
+                            }
+                        sharedFileUri = null
+                    }
+                }
             }
         }
+    }
+
+    companion object {
+        private val LOCAL_BOOK_MIME = setOf(
+            "text/plain",
+            "application/epub+zip",
+            "application/epub",
+            "application/octet-stream",
+            "application/zip",
+        )
     }
 }
