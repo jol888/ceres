@@ -9,7 +9,7 @@ import java.io.IOException
 
 class WebDavException(message: String) : IOException(message)
 
-/** Minimal WebDAV client (Basic auth) for Ceres shelf sync. */
+/** WebDAV client (Basic auth) for Ceres shelf sync: MKCOL, GET/HEAD, PUT, DELETE, MOVE, PROPFIND. */
 class WebDavClient(
     baseUrl: String,
     private val username: String,
@@ -73,15 +73,30 @@ class WebDavClient(
         }
     }
 
-    /** Content-Length when the server reports it; otherwise the downloaded size, or null if missing. */
+    /**
+     * Reported Content-Length via HEAD when possible; otherwise GET headers without reading the body
+     * when length is present. Falls back to downloading only if the server omits Content-Length.
+     */
     fun probeLength(relative: String): Long? {
         val url = join(root, relative)
+        request("HEAD", url).use { resp ->
+            when (resp.code) {
+                200 -> resp.header("Content-Length")?.toLongOrNull()?.let { return it }
+                404 -> return null
+                401, 403 -> throw WebDavException("WebDAV 认证失败 (${resp.code})")
+                else -> Unit // 405/501/etc. → GET fallback
+            }
+        }
         return request("GET", url).use { resp ->
             when (resp.code) {
                 200 -> {
                     val declared = resp.header("Content-Length")?.toLongOrNull()
-                    val bytes = resp.body.bytes()
-                    declared ?: bytes.size.toLong()
+                    if (declared != null) {
+                        resp.body.close()
+                        declared
+                    } else {
+                        resp.body.bytes().size.toLong()
+                    }
                 }
                 404 -> null
                 401, 403 -> throw WebDavException("WebDAV 认证失败 (${resp.code})")
@@ -89,6 +104,41 @@ class WebDavClient(
             }
         }
     }
+
+    /** MOVE [from] → [to]. Destination is an absolute URI (RFC 4918). */
+    fun move(from: String, to: String, overwrite: Boolean = true) {
+        val fromUrl = join(root, from)
+        val toUrl = join(root, to)
+        request(
+            "MOVE",
+            fromUrl,
+            headers = mapOf(
+                "Destination" to toUrl,
+                "Overwrite" to if (overwrite) "T" else "F",
+            ),
+        ).use { resp ->
+            when (resp.code) {
+                201, 204, 207 -> Unit
+                401, 403 -> throw WebDavException("WebDAV 认证失败 (${resp.code})")
+                409 -> throw WebDavException("移动冲突 HTTP 409：$from → $to")
+                412 -> throw WebDavException("目标已存在且禁止覆盖：$to")
+                else -> throw WebDavException("移动失败 HTTP ${resp.code}：$from → $to")
+            }
+        }
+    }
+
+    fun delete(relative: String) {
+        val url = join(root, relative)
+        request("DELETE", url).use { resp ->
+            when (resp.code) {
+                in 200..299, 404 -> Unit
+                401, 403 -> throw WebDavException("WebDAV 认证失败 (${resp.code})")
+                else -> throw WebDavException("删除失败 HTTP ${resp.code}：$url")
+            }
+        }
+    }
+
+    fun exists(relative: String): Boolean = probeLength(relative) != null
 
     fun test(): String {
         ensureDir("")
@@ -111,12 +161,16 @@ class WebDavClient(
         url: String,
         body: okhttp3.RequestBody? = null,
         depth: Int? = null,
+        headers: Map<String, String> = emptyMap(),
     ) = Http.client.newCall(
         Request.Builder()
             .url(url)
             .method(method, body)
             .header("Authorization", auth)
-            .apply { if (depth != null) header("Depth", depth.toString()) }
+            .apply {
+                if (depth != null) header("Depth", depth.toString())
+                headers.forEach { (k, v) -> header(k, v) }
+            }
             .build(),
     ).execute()
 

@@ -30,4 +30,25 @@ class LocalImporterTest {
         val p = LocalImporter.parseTxt(txt.toByteArray(charset("GB18030")), "b.txt")
         assertEquals(listOf("第一章 甲", "第二章 乙"), p.chapters.map { it.first })
     }
+
+    @Test
+    fun customChapterRegexSplitsOnVolumeMarkers() {
+        val txt = "前言字\n卷一 风起\n甲段\n卷二 云涌\n乙段\n"
+        val p = LocalImporter.parseTxt(txt.toByteArray(), "x.txt", "^卷[一二三四五六七八九十百千]+.*")
+        assertEquals(listOf("前言", "卷一 风起", "卷二 云涌"), p.chapters.map { it.first })
+        assertEquals(listOf("前言字"), p.chapters[0].second)
+        assertEquals(listOf("甲段"), p.chapters[1].second)
+        assertEquals(listOf("乙段"), p.chapters[2].second)
+    }
+
+    @Test
+    fun blankOrInvalidCustomRegexFallsBackToDefault() {
+        val txt = "第一章 甲\n内容\n第二章 乙\n内容"
+        val blank = LocalImporter.parseTxt(txt.toByteArray(), "c.txt", "   ")
+        assertEquals(listOf("第一章 甲", "第二章 乙"), blank.chapters.map { it.first })
+        val bad = LocalImporter.parseTxt(txt.toByteArray(), "c.txt", "[unclosed")
+        assertEquals(listOf("第一章 甲", "第二章 乙"), bad.chapters.map { it.first })
+        assertEquals(true, LocalImporter.isValidChapterRegex(""))
+        assertEquals(false, LocalImporter.isValidChapterRegex("[unclosed"))
+    }
 }

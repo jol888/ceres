@@ -71,4 +71,17 @@ class WebDavSyncTest {
         assertEquals("评分 8.5", bookStats("8.5", ""))
         assertNull(bookStats("0", null))
     }
+
+    @Test
+    fun moveDestinationIsAbsoluteUriUnderRoot() {
+        val root = WebDavClient.normalizeRoot("https://dav.example/remote.php/dav/files/u")
+        assertEquals(
+            "https://dav.example/remote.php/dav/files/u/ceres/blobs/abc",
+            WebDavClient.join(root, "ceres/blobs/abc"),
+        )
+        assertEquals(
+            "https://dav.example/remote.php/dav/files/u/ceres/incoming/abc",
+            WebDavClient.join(root, "ceres/incoming/abc"),
+        )
+    }
 }

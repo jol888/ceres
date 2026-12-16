@@ -27,6 +27,7 @@ class LocalImporter(
     private val books: BookRepository,
     private val db: AppDatabase,
     private val library: LibraryStore,
+    private val settings: Settings,
 ) {
 
     data class Parsed(val title: String, val author: String, val chapters: List<Pair<String, List<String>>>)
@@ -35,7 +36,11 @@ class LocalImporter(
         val name = displayName(uri)
         val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
             ?: error("无法读取文件")
-        val parsed = if (name.endsWith(".epub", true)) parseEpub(bytes, name) else parseTxt(bytes, name)
+        val parsed = if (name.endsWith(".epub", true)) {
+            parseEpub(bytes, name)
+        } else {
+            parseTxt(bytes, name, settings.reader.value.txtChapterRegex)
+        }
         require(parsed.chapters.isNotEmpty()) { "没有解析到内容" }
         val written = LocalContent.write(parsed.chapters)
         val hash = sha256(written.bytes)
@@ -91,9 +96,11 @@ class LocalImporter(
     }
 
     companion object {
-        private val CHAPTER = Regex(
-            "((第[0-9零〇一二两三四五六七八九十百千万]+[章节回卷集部篇])|序章|序言|楔子|引子|番外|尾声|后记|Chapter\\s*\\d+).{0,40}",
-        )
+        /** Built-in heading pattern used when the setting is blank. */
+        const val DEFAULT_CHAPTER_REGEX =
+            "((第[0-9零〇一二两三四五六七八九十百千万]+[章节回卷集部篇])|序章|序言|楔子|引子|番外|尾声|后记|Chapter\\s*\\d+).{0,40}"
+
+        private val CHAPTER = Regex(DEFAULT_CHAPTER_REGEX)
         private const val MAX_HEADING = 60
 
         fun decodeText(bytes: ByteArray): String {
@@ -108,13 +115,27 @@ class LocalImporter(
             return text.removePrefix("\uFEFF")
         }
 
+        /** Compiles [pattern]; blank or invalid falls back to the built-in regex. */
+        fun chapterRegex(pattern: String?): Regex {
+            val raw = pattern?.trim().orEmpty()
+            if (raw.isEmpty()) return CHAPTER
+            return runCatching { Regex(raw) }.getOrDefault(CHAPTER)
+        }
+
+        fun isValidChapterRegex(pattern: String): Boolean {
+            val raw = pattern.trim()
+            if (raw.isEmpty()) return true
+            return runCatching { Regex(raw); true }.getOrDefault(false)
+        }
+
         private fun blank(c: Char) = c.isWhitespace() || c == '\u3000' || c == '\u00A0'
 
         /** One pass over the lines: trimmed non-empty lines, split into sections at chapter headings. */
-        fun parseTxt(bytes: ByteArray, fileName: String): Parsed {
+        fun parseTxt(bytes: ByteArray, fileName: String, chapterPattern: String? = null): Parsed {
             var text = decodeText(bytes)
             if (text.indexOf('\n') < 0) text = text.replace('\r', '\n')
             val title = fileName.substringBeforeLast('.').substringBefore("作者").trim('《', '》', ' ')
+            val heading = chapterRegex(chapterPattern)
             val sections = ArrayList<Pair<String?, ArrayList<String>>>()
             var cur = ArrayList<String>()
             sections.add(null to cur)
@@ -130,7 +151,7 @@ class LocalImporter(
                 while (e > s && blank(text[e - 1])) e--
                 if (e > s) {
                     val line = text.substring(s, e)
-                    if (e - s <= MAX_HEADING && CHAPTER.matches(line)) {
+                    if (e - s <= MAX_HEADING && heading.matches(line)) {
                         headings++
                         cur = ArrayList()
                         sections.add(line to cur)

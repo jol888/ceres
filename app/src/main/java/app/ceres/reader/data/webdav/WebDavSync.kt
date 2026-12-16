@@ -273,10 +273,17 @@ class WebDavSync(
             val existing = runCatching { client.probeLength(blobPath) }.getOrNull()
             if (existing == file.length()) continue
             val incoming = "$INCOMING_DIR/$hash"
-            client.putBytes(incoming, file.readBytes())
-            val len = client.probeLength(incoming) ?: continue
-            if (len != file.length()) throw WebDavException("上传校验失败：$hash（$len != ${file.length()}）")
-            client.putBytes(blobPath, file.readBytes())
+            val staged = runCatching { client.probeLength(incoming) }.getOrNull()
+            if (staged != file.length()) {
+                client.putBytes(incoming, file.readBytes())
+                val len = client.probeLength(incoming)
+                    ?: throw WebDavException("上传后无法读取 staging：$hash")
+                if (len != file.length()) {
+                    throw WebDavException("上传校验失败：$hash（$len != ${file.length()}）")
+                }
+            }
+            // Verified staging → final path (same-volume rename; not a second upload).
+            client.move(incoming, blobPath, overwrite = true)
         }
     }
 
