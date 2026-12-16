@@ -61,6 +61,7 @@ fun SettingsScreen(onBack: () -> Unit, openTransfer: () -> Unit) {
 
     var backingUp by remember { mutableStateOf(false) }
     var exportAt by remember { mutableStateOf(0L) }
+    var errorDialog by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     LaunchedEffect(Unit) {
         fanqieDevice = withContext(Dispatchers.IO) { runCatching { FanqieClient.currentDeviceId() }.getOrNull() }
@@ -273,7 +274,7 @@ fun SettingsScreen(onBack: () -> Unit, openTransfer: () -> Unit) {
                     scope.launch {
                         runCatching { AppGraph.webDav.test() }
                             .onSuccess { Toast.makeText(context, "连接成功\n$it", Toast.LENGTH_SHORT).show() }
-                            .onFailure { Toast.makeText(context, "连接失败：${it.message}", Toast.LENGTH_LONG).show() }
+                            .onFailure { errorDialog = "连接失败" to (it.message ?: it.toString()) }
                         syncing = false
                     }
                 }
@@ -282,7 +283,7 @@ fun SettingsScreen(onBack: () -> Unit, openTransfer: () -> Unit) {
                     scope.launch {
                         runCatching { AppGraph.webDav.sync() }
                             .onSuccess { Toast.makeText(context, it.message, Toast.LENGTH_SHORT).show() }
-                            .onFailure { Toast.makeText(context, "同步失败：${it.message}", Toast.LENGTH_LONG).show() }
+                            .onFailure { errorDialog = "同步失败" to (it.message ?: it.toString()) }
                         syncing = false
                     }
                 }
@@ -293,7 +294,7 @@ fun SettingsScreen(onBack: () -> Unit, openTransfer: () -> Unit) {
                     scope.launch {
                         runCatching { AppGraph.webDav.uploadOnly() }
                             .onSuccess { Toast.makeText(context, it.message, Toast.LENGTH_SHORT).show() }
-                            .onFailure { Toast.makeText(context, "上传失败：${it.message}", Toast.LENGTH_LONG).show() }
+                            .onFailure { errorDialog = "上传失败" to (it.message ?: it.toString()) }
                         syncing = false
                     }
                 }
@@ -302,7 +303,7 @@ fun SettingsScreen(onBack: () -> Unit, openTransfer: () -> Unit) {
                     scope.launch {
                         runCatching { AppGraph.webDav.downloadOnly() }
                             .onSuccess { Toast.makeText(context, it.message, Toast.LENGTH_SHORT).show() }
-                            .onFailure { Toast.makeText(context, "下载失败：${it.message}", Toast.LENGTH_LONG).show() }
+                            .onFailure { errorDialog = "下载失败" to (it.message ?: it.toString()) }
                         syncing = false
                     }
                 }
@@ -414,5 +415,9 @@ fun SettingsScreen(onBack: () -> Unit, openTransfer: () -> Unit) {
             },
             onDismiss = { updateDialog = null },
         )
+    }
+
+    errorDialog?.let { (title, text) ->
+        ErrorDialog(title = title, text = text, onDismiss = { errorDialog = null })
     }
 }

@@ -18,6 +18,7 @@ import app.ceres.reader.library.explain
 import app.ceres.reader.library.fold
 import app.ceres.reader.library.placeExisting
 import app.ceres.reader.library.replay
+import app.ceres.reader.util.sha256
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -269,21 +270,43 @@ class WebDavSync(
         for (hash in hashes) {
             val file = library.contentFileForHash(hash)
             if (!file.isFile) continue
+            val bytes = file.readBytes()
+            val size = bytes.size.toLong()
+            // Book id is sha256(content); refuse to upload a mismatched local file under that name.
+            val digest = sha256(bytes)
+            if (digest != hash) {
+                throw WebDavException(
+                    "本地正文与书名哈希不一致\n" +
+                        "期望：$hash\n实际：$digest\n本地字节：$size",
+                )
+            }
             val blobPath = "$BLOBS_DIR/$hash"
-            val existing = runCatching { client.probeLength(blobPath) }.getOrNull()
-            if (existing == file.length()) continue
+            val existing = client.probeLengthRetry(blobPath, expect = size)
+            if (existing == size) continue
             val incoming = "$INCOMING_DIR/$hash"
-            val staged = runCatching { client.probeLength(incoming) }.getOrNull()
-            if (staged != file.length()) {
-                client.putBytes(incoming, file.readBytes())
-                val len = client.probeLength(incoming)
-                    ?: throw WebDavException("上传后无法读取 staging：$hash")
-                if (len != file.length()) {
-                    throw WebDavException("上传校验失败：$hash（$len != ${file.length()}）")
+            val staged = client.probeLengthRetry(incoming, expect = size)
+            if (staged != size) {
+                client.putBytes(incoming, bytes)
+                val len = client.probeLengthRetry(incoming, expect = size)
+                    ?: throw WebDavException(
+                        "上传后无法读取 staging\n哈希：$hash\n本地字节：$size",
+                    )
+                if (len != size) {
+                    throw WebDavException(
+                        "上传校验失败（长度不一致）\n" +
+                            "哈希：$hash\n云端探测：$len\n本地字节：$size\n差值：${len - size}",
+                    )
                 }
             }
             // Verified staging → final path (same-volume rename; not a second upload).
             client.move(incoming, blobPath, overwrite = true)
+            val finalLen = client.probeLengthRetry(blobPath, expect = size)
+            if (finalLen != size) {
+                throw WebDavException(
+                    "MOVE 后校验失败（长度不一致）\n" +
+                        "哈希：$hash\nblobs 探测：$finalLen\n本地字节：$size\n差值：${(finalLen ?: -1) - size}",
+                )
+            }
         }
     }
 

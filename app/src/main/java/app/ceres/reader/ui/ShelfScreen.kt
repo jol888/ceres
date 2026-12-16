@@ -65,6 +65,7 @@ fun ShelfScreen(
 
     val webDav by AppGraph.settings.webDav.collectAsState()
     var syncing by remember { mutableStateOf(false) }
+    var errorDialog by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     Screen(title = "书架", actions = {
         Action("搜索", openSearch)
@@ -77,7 +78,7 @@ fun ShelfScreen(
                 scope.launch {
                     runCatching { AppGraph.webDav.sync() }
                         .onSuccess { Toast.makeText(context, it.message, Toast.LENGTH_SHORT).show() }
-                        .onFailure { Toast.makeText(context, "同步失败：${it.message}", Toast.LENGTH_LONG).show() }
+                        .onFailure { errorDialog = "同步失败" to (it.message ?: it.toString()) }
                     syncing = false
                 }
             }
@@ -154,5 +155,9 @@ fun ShelfScreen(
             })
         }
         OptionsDialog(book.name, options) { menuFor = null }
+    }
+
+    errorDialog?.let { (title, text) ->
+        ErrorDialog(title = title, text = text, onDismiss = { errorDialog = null })
     }
 }

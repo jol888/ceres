@@ -51,6 +51,7 @@ fun DeskScreen(
     var showImport by remember { mutableStateOf(false) }
     var showMore by remember { mutableStateOf(false) }
     var askBookId by remember { mutableStateOf(false) }
+    var errorDialog by remember { mutableStateOf<Pair<String, String>?>(null) }
 
     val shelfName = remember(shelves) { shelves.associate { it.id to it.name } }
 
@@ -93,7 +94,7 @@ fun DeskScreen(
                 scope.launch {
                     runCatching { AppGraph.webDav.sync() }
                         .onSuccess { Toast.makeText(context, it.message, Toast.LENGTH_SHORT).show() }
-                        .onFailure { Toast.makeText(context, "同步失败：${it.message}", Toast.LENGTH_LONG).show() }
+                        .onFailure { errorDialog = "同步失败" to (it.message ?: it.toString()) }
                     syncing = false
                 }
             }
@@ -211,5 +212,9 @@ fun DeskScreen(
             })
         }
         OptionsDialog(book.name, options) { menuFor = null }
+    }
+
+    errorDialog?.let { (title, text) ->
+        ErrorDialog(title = title, text = text, onDismiss = { errorDialog = null })
     }
 }

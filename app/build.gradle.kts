@@ -12,8 +12,8 @@ android {
         applicationId = "app.ceres.reader"
         minSdk = 26
         targetSdk = 36
-        versionCode = 21
-        versionName = "0.2.10"
+        versionCode = 22
+        versionName = "0.2.11"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "UPDATE_REPO", "\"jol888/ceres\"")
     }

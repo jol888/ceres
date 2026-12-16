@@ -1,11 +1,12 @@
 package app.ceres.reader.data.webdav
 
-import app.ceres.reader.rule.Http
 import okhttp3.Credentials
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
+import java.util.concurrent.TimeUnit
 
 class WebDavException(message: String) : IOException(message)
 
@@ -18,6 +19,20 @@ class WebDavClient(
     private val root = normalizeRoot(baseUrl)
     private val auth = Credentials.basic(username, password)
     private val jsonType = "application/json; charset=utf-8".toMediaType()
+
+    /**
+     * Dedicated client: WebDAV must not follow redirects (MOVE/PUT would break), and blob
+     * uploads need far longer than the shared book-source HTTP timeouts (30s).
+     */
+    private val http = OkHttpClient.Builder()
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.MINUTES)
+        .writeTimeout(10, TimeUnit.MINUTES)
+        .callTimeout(0, TimeUnit.MILLISECONDS)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .retryOnConnectionFailure(true)
+        .build()
 
     fun ensureDir(relative: String = "") {
         val parts = relative.trim('/').split('/').filter { it.isNotBlank() }
@@ -105,6 +120,17 @@ class WebDavClient(
         }
     }
 
+    /** HEAD/GET length with short retries — some DAV stacks lag right after PUT. */
+    fun probeLengthRetry(relative: String, expect: Long? = null, attempts: Int = 5): Long? {
+        var last: Long? = null
+        repeat(attempts) { i ->
+            last = runCatching { probeLength(relative) }.getOrNull()
+            if (last != null && (expect == null || last == expect)) return last
+            if (i < attempts - 1) Thread.sleep(250L * (i + 1))
+        }
+        return last
+    }
+
     /** MOVE [from] → [to]. Destination is an absolute URI (RFC 4918). */
     fun move(from: String, to: String, overwrite: Boolean = true) {
         val fromUrl = join(root, from)
@@ -162,7 +188,7 @@ class WebDavClient(
         body: okhttp3.RequestBody? = null,
         depth: Int? = null,
         headers: Map<String, String> = emptyMap(),
-    ) = Http.client.newCall(
+    ) = http.newCall(
         Request.Builder()
             .url(url)
             .method(method, body)
