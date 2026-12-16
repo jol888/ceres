@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.dp
 import app.ceres.reader.AppGraph
 import app.ceres.reader.data.SourceRepository
 import app.ceres.reader.data.model.SourceItem
+import app.ceres.reader.library.SourceOps
 import kotlinx.coroutines.launch
 
 private fun isImportUrl(text: String): Boolean =
@@ -53,7 +54,7 @@ fun SourcesScreen(onBack: () -> Unit, openDebug: (String) -> Unit, openLogin: (S
     fun runImport(block: suspend () -> Int) {
         busy = true
         scope.launch {
-            runCatching { block() }
+            runCatching { SourceOps.import(block) }
                 .onSuccess { Toast.makeText(context, "导入 $it 个书源", Toast.LENGTH_SHORT).show() }
                 .onFailure { Toast.makeText(context, "导入失败：${it.message}", Toast.LENGTH_LONG).show() }
             busy = false
@@ -68,8 +69,8 @@ fun SourcesScreen(onBack: () -> Unit, openDebug: (String) -> Unit, openLogin: (S
 
     Screen(title = "书源", onBack = onBack, actions = {
         Action("导入") { showImport = true }
-        Action("全开") { scope.launch { AppGraph.sources.setAllEnabled(true) } }
-        Action("全关") { scope.launch { AppGraph.sources.setAllEnabled(false) } }
+        Action("全开") { scope.launch { SourceOps.setAllEnabled(true) } }
+        Action("全关") { scope.launch { SourceOps.setAllEnabled(false) } }
     }) {
         val list = sources
         when {
@@ -90,7 +91,7 @@ fun SourcesScreen(onBack: () -> Unit, openDebug: (String) -> Unit, openLogin: (S
                         Modifier
                             .fillMaxWidth()
                             .combinedClickableCompat(
-                                { scope.launch { AppGraph.sources.setEnabled(s.url, !s.enabled) } },
+                                { scope.launch { SourceOps.setEnabled(s.url, !s.enabled) } },
                                 { menuFor = s },
                             )
                             .padding(horizontal = 16.dp, vertical = 12.dp),
@@ -160,8 +161,8 @@ fun SourcesScreen(onBack: () -> Unit, openDebug: (String) -> Unit, openLogin: (S
         OptionsDialog(s.name, listOfNotNull(
             ("登录" to { openLogin(s.url) }).takeIf { needsLogin },
             "调试（搜索→目录→正文→段评）" to { openDebug(s.url) },
-            (if (s.enabled) "禁用" else "启用") to { scope.launch { AppGraph.sources.setEnabled(s.url, !s.enabled) }; Unit },
-            "删除" to { scope.launch { AppGraph.sources.delete(s.url) }; Unit },
+            (if (s.enabled) "禁用" else "启用") to { scope.launch { SourceOps.setEnabled(s.url, !s.enabled) }; Unit },
+            "删除" to { scope.launch { SourceOps.delete(s.url) }; Unit },
         )) { menuFor = null }
     }
 }

@@ -43,7 +43,12 @@ data class Book(
     var durChapterPos: Int = 0,
     var durChapterTitle: String? = null,
     var durChapterTime: Long = 0,
+    /** True while the book is in this library (on the desk or a shelf). */
     var inShelf: Boolean = false,
+    var onDesk: Boolean = false,
+    var shelfId: String? = null,
+    var originShelfId: String? = null,
+    @ColumnInfo(defaultValue = "0") var deskEnteredAt: Long = 0,
     var addTime: Long = System.currentTimeMillis(),
     override var variable: String? = null,
 ) : RuleData {
@@ -53,6 +58,26 @@ data class Book(
     @Ignore
     var reverseToc: Boolean = false
 }
+
+@Entity(tableName = "shelves")
+data class ShelfEntity(
+    @PrimaryKey val id: String,
+    val name: String,
+    val createdAt: Long,
+)
+
+/** Ops not yet folded into the published snapshot. */
+@Entity(tableName = "ops")
+data class OpEntity(
+    @PrimaryKey val time: Long,
+    val json: String,
+)
+
+@Entity(tableName = "library_meta")
+data class LibraryMetaEntity(
+    @PrimaryKey val key: String,
+    val value: String,
+)
 
 @Entity(
     tableName = "chapters",

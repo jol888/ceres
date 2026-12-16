@@ -11,13 +11,16 @@ import app.ceres.reader.data.Settings
 import app.ceres.reader.data.SourceRepository
 import app.ceres.reader.data.model.KvEntry
 import app.ceres.reader.data.webdav.WebDavSync
+import app.ceres.reader.data.localHashOf
+import app.ceres.reader.library.LibraryStore
+import app.ceres.reader.library.Op
+import app.ceres.reader.library.Ops
+import app.ceres.reader.library.toCard
 import app.ceres.reader.rule.KeyValueStore
 import app.ceres.reader.rule.Kv
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -31,6 +34,8 @@ object AppGraph {
         private set
     lateinit var books: BookRepository
         private set
+    lateinit var library: LibraryStore
+        private set
     lateinit var cache: CacheManager
         private set
     lateinit var importer: LocalImporter
@@ -41,7 +46,6 @@ object AppGraph {
         private set
 
     val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private var progressSyncJob: Job? = null
 
     fun init(context: Context) {
         db = AppDatabase.create(context)
@@ -49,22 +53,43 @@ object AppGraph {
         settings = Settings(context)
         val assets = context.applicationContext.assets
         sources = SourceRepository(db.sourceDao(), settings) { name -> assets.open(name) }
-        books = BookRepository(db, sources, File(context.filesDir, "books"))
-        cache = CacheManager(appScope, books)
-        importer = LocalImporter(context.applicationContext, books, db)
-        webDav = WebDavSync(books, sources, settings)
-        backup = BackupManager(sources, settings, webDav)
-    }
-
-    /** Debounce WebDAV progress upload after reading. */
-    fun scheduleProgressSync(delayMs: Long = 2_500) {
-        if (!webDav.configured()) return
-        if (!settings.webDav.value.autoSync) return
-        progressSyncJob?.cancel()
-        progressSyncJob = appScope.launch {
-            delay(delayMs)
-            runCatching { webDav.pushProgressIfNeeded() }
+        val booksDir = File(context.filesDir, "books")
+        books = BookRepository(db, sources, booksDir)
+        library = LibraryStore(db, booksDir)
+        books.onProgress = { book, index, pos, title, time ->
+            library.append(
+                Op(
+                    time = time,
+                    type = Ops.PROGRESS,
+                    bookId = book.bookUrl,
+                    card = book.toCard(),
+                    index = index,
+                    pos = pos,
+                    title = title,
+                    variable = book.variable,
+                ),
+            )
         }
+        books.onTake = { book ->
+            library.append(
+                Op(
+                    time = System.currentTimeMillis(),
+                    type = Ops.TAKE,
+                    bookId = book.bookUrl,
+                    card = book.toCard(),
+                ),
+            )
+        }
+        cache = CacheManager(appScope, books)
+        importer = LocalImporter(context.applicationContext, books, db, library)
+        webDav = WebDavSync(books, sources, settings, library)
+        books.ensureLocalBlob = ensure@{ book ->
+            val hash = localHashOf(book.bookUrl) ?: return@ensure
+            if (!webDav.configured()) return@ensure
+            webDav.ensureBlob(hash)
+        }
+        backup = BackupManager(sources, settings, webDav)
+        appScope.launch { library.ensureReady() }
     }
 }
 

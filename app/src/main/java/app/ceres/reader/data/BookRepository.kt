@@ -50,8 +50,19 @@ class BookRepository(
         book.durChapterPos = pos
         book.durChapterTitle = title
         book.durChapterTime = System.currentTimeMillis()
-        bookDao.saveProgress(book.bookUrl, index, pos, title, book.durChapterTime)
+        val hook = onProgress
+        if (hook != null) {
+            hook(book, index, pos, title, book.durChapterTime)
+        } else {
+            bookDao.saveProgress(book.bookUrl, index, pos, title, book.durChapterTime, book.variable)
+        }
     }
+
+    /** Optional hook so [LibraryStore] can coalesce progress into the op queue. */
+    var onProgress: (suspend (Book, Int, Int, String?, Long) -> Unit)? = null
+
+    /** Optional hook to place a newly imported online book onto the desk through the op queue. */
+    var onTake: (suspend (Book) -> Unit)? = null
 
     suspend fun delete(book: Book) {
         bookDao.delete(book.bookUrl)
@@ -75,22 +86,24 @@ class BookRepository(
         return chapters
     }
 
-    /** Adds the Fanqie book [bookId] to the shelf, fetching its info and TOC when it is new. */
+    /** Fetches Fanqie info/TOC, then places the book on the desk via [onTake] when set. */
     suspend fun importFanqie(bookId: String): Book {
         val url = FanqieUrls.book(bookId)
-        get(url)?.let { book ->
-            if (!book.inShelf) save(book.copy(inShelf = true))
-            return book.copy(inShelf = true)
+        get(url)?.let { existing ->
+            val book = existing.copy(inShelf = true, onDesk = true)
+            chapterDao.list(url).ifEmpty { refresh(book) }
+            onTake?.invoke(book) ?: bookDao.upsert(book)
+            return book
         }
         val src = sources.fanqie()
-        val book = Book(bookUrl = url, origin = src.bookSourceUrl, originName = src.bookSourceName, inShelf = true)
+        val book = Book(bookUrl = url, origin = src.bookSourceUrl, originName = src.bookSourceName, inShelf = true, onDesk = true)
         val chapters = runInterruptible(Dispatchers.IO) {
             val body = WebBook.getBookInfo(src, book)
             if (book.name.isBlank()) throw SourceException("没有找到书号 $bookId 对应的书籍")
             WebBook.getChapterList(src, book, body)
         }
-        bookDao.upsert(book)
         chapterDao.replace(url, chapters)
+        onTake?.invoke(book) ?: bookDao.upsert(book)
         return book
     }
 
@@ -139,9 +152,14 @@ class BookRepository(
 
     private val inFlight = ConcurrentHashMap<String, Mutex>()
 
+    /** Optional hook to fetch a missing local content blob (e.g. from WebDAV). */
+    var ensureLocalBlob: (suspend (Book) -> Unit)? = null
+
     suspend fun content(book: Book, chapter: BookChapter, next: BookChapter?, useCache: Boolean = true): List<String> {
         if (book.isLocal) {
             LOCAL_RANGE.matchEntire(chapter.url)?.let { m ->
+                val file = File(bookDir(book), LOCAL_CONTENT)
+                if (!file.isFile) ensureLocalBlob?.invoke(book)
                 return readLocal(book, m.groupValues[1].toLong(), m.groupValues[2].toInt())
             }
         }

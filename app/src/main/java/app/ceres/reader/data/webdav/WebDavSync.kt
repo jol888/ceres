@@ -5,15 +5,26 @@ import app.ceres.reader.data.Settings
 import app.ceres.reader.data.SourceRepository
 import app.ceres.reader.data.SourceSubscription
 import app.ceres.reader.data.WebDavSettings
+import app.ceres.reader.data.localHashOf
 import app.ceres.reader.data.model.Book
 import app.ceres.reader.data.model.SourceEntity
-import com.google.gson.Gson
-import com.google.gson.GsonBuilder
+import app.ceres.reader.library.LibraryCodec
+import app.ceres.reader.library.LibraryState
+import app.ceres.reader.library.LibraryStore
+import app.ceres.reader.library.Op
+import app.ceres.reader.library.Ops
+import app.ceres.reader.library.SnapBook
+import app.ceres.reader.library.explain
+import app.ceres.reader.library.fold
+import app.ceres.reader.library.placeExisting
+import app.ceres.reader.library.replay
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.UUID
 
+/** Legacy shelf file (v1); kept on the server and read once when no snapshot exists. */
 data class SyncBook(
     val bookUrl: String = "",
     val origin: String = "",
@@ -56,7 +67,6 @@ data class SyncSource(
     val enabled: Boolean = true,
     val sortOrder: Int = 0,
     val hasReview: Boolean = false,
-    /** Full Legado source JSON. */
     val json: String = "",
     val updatedAt: Long = 0,
 )
@@ -81,8 +91,9 @@ class WebDavSync(
     private val books: BookRepository,
     private val sources: SourceRepository,
     private val settings: Settings,
+    private val library: LibraryStore,
 ) {
-    private val gson: Gson = GsonBuilder().disableHtmlEscaping().create()
+    private val gson = LibraryCodec.gson
     private val mutex = Mutex()
 
     fun configured(): Boolean = settings.webDav.value.let { it.enabled && it.url.isNotBlank() }
@@ -93,52 +104,94 @@ class WebDavSync(
 
     suspend fun sync(): SyncResult = mutex.withLock {
         withContext(Dispatchers.IO) {
+            library.ensureReady()
             val cfg = settings.webDav.value
             requireConfigured(cfg)
             val client = client(cfg)
             client.ensureDir(DIR)
+            client.ensureDir(BLOBS_DIR)
+            client.ensureDir(INCOMING_DIR)
 
-            val localBooks = books.shelfList()
-            val localRemoved = settings.webDavRemovals()
-            val remote = download(client) ?: SyncSnapshot()
-            val merged = merge(localBooks, localRemoved, remote)
-            applyLocal(merged)
-            upload(client, merged)
-            settings.clearWebDavRemovals(merged.removed.map { it.bookUrl }.toSet())
-            val sourceCount = syncSources(client, upload = true)
+            uploadReferencedBlobs(client)
+
+            val deviceId = library.deviceId()
+            val localOps = library.unpublishedOps()
+            val remoteSnap = downloadLibrarySnapshot(client) ?: migrateLegacyShelf(client)
+            val remoteQueue = downloadQueue(client)
+
+            val mergedQueue = mergeQueues(remoteQueue, localOps)
+            val played = replay(remoteSnap, mergedQueue)
+            if (played.pending != null) {
+                library.replaceAll(remoteSnap, mergedQueue)
+                return@withContext SyncResult(
+                    0, remoteQueue.size, 0,
+                    "同步停下：${played.reason}（${played.pending.explain()}）",
+                )
+            }
+
+            val marks = remoteSnap.watermarks.toMutableMap()
+            marks[deviceId] = mergedQueue.maxOfOrNull { it.time } ?: maxOf(remoteSnap.foldedThrough, System.currentTimeMillis())
+            val (folded, remaining) = fold(remoteSnap, mergedQueue, marks)
+            uploadLibrary(client, folded, remaining)
+            library.replaceAll(folded, remaining)
             settings.touchWebDavSync(System.currentTimeMillis())
             SyncResult(
-                uploaded = merged.books.size,
-                downloaded = remote.books.size,
-                merged = merged.books.size,
-                message = "已同步 ${merged.books.size} 本（云端 ${remote.books.size} → 合并 ${merged.books.size}）、$sourceCount 个书源",
+                uploaded = remaining.size,
+                downloaded = remoteQueue.size,
+                merged = mergedQueue.size,
+                message = "已同步：快照折到 ${folded.foldedThrough}，队列 ${remaining.size} 条、书 ${folded.books.size} 本、书源 ${folded.sources.size} 个",
             )
         }
     }
 
-    /** Merges the shared source file into local sources; returns the merged source count. */
-    private suspend fun syncSources(client: WebDavClient, upload: Boolean): Int {
-        val remote = downloadSources(client) ?: SourceSnapshot()
-        val local = localSourceSnapshot()
-        val merged = mergeSources(local, remote)
-        val localByUrl = local.sources.associateBy { it.url }
-        val upserts = merged.sources.filter { localByUrl[it.url] != it }.map { it.toEntity() }
-        val keep = merged.sources.map { it.url }.toSet()
-        val deletes = local.sources.map { it.url }.filter { it !in keep }
-        sources.applySynced(upserts, deletes)
-        settings.setSourceRemovals(merged.removed)
-        settings.setSourceSubscriptions(merged.subscriptions)
-        if (upload) uploadSources(client, merged)
-        return merged.sources.size
+    /** Clause 50: local result replaces the cloud. */
+    suspend fun uploadOnly(): SyncResult = mutex.withLock {
+        withContext(Dispatchers.IO) {
+            library.ensureReady()
+            val cfg = settings.webDav.value
+            requireConfigured(cfg)
+            val client = client(cfg)
+            client.ensureDir(DIR)
+            client.ensureDir(BLOBS_DIR)
+            client.ensureDir(INCOMING_DIR)
+            uploadReferencedBlobs(client)
+            val deviceId = library.deviceId()
+            val state = library.currentState()
+            val queue = library.unpublishedOps()
+            val marks = state.watermarks.toMutableMap()
+            marks[deviceId] = queue.maxOfOrNull { it.time } ?: maxOf(state.foldedThrough, System.currentTimeMillis())
+            val published = state.copy(watermarks = marks, foldedThrough = marks.values.minOrNull() ?: state.foldedThrough)
+            // Publish current display as snapshot with empty queue (local ops already applied).
+            uploadLibrary(client, published, emptyList())
+            library.replaceAll(published, emptyList())
+            settings.touchWebDavSync(System.currentTimeMillis())
+            SyncResult(
+                published.books.size, 0, published.books.size,
+                "已上传案头快照 ${published.books.size} 本、${published.sources.size} 个书源",
+            )
+        }
     }
 
-    private suspend fun localSourceSnapshot() = SourceSnapshot(
-        sources = sources.allEntities().map { it.toSync() },
-        removed = settings.sourceRemovals(),
-        subscriptions = settings.sourceSubscriptions(),
-    )
+    /** Clause 50: drop unpublished local ops and take the cloud. */
+    suspend fun downloadOnly(): SyncResult = mutex.withLock {
+        withContext(Dispatchers.IO) {
+            library.ensureReady()
+            val cfg = settings.webDav.value
+            requireConfigured(cfg)
+            val client = client(cfg)
+            val remoteSnap = downloadLibrarySnapshot(client) ?: migrateLegacyShelf(client)
+            val remoteQueue = downloadQueue(client)
+            val conflict = library.replaceAll(remoteSnap, remoteQueue)
+            downloadMissingBlobs(client, remoteSnap, remoteQueue)
+            settings.touchWebDavSync(System.currentTimeMillis())
+            if (conflict != null) {
+                SyncResult(0, remoteQueue.size, 0, "已下载，但停下：${conflict.reason}")
+            } else {
+                SyncResult(0, remoteQueue.size, remoteSnap.books.size, "已下载快照 ${remoteSnap.books.size} 本、队列 ${remoteQueue.size} 条")
+            }
+        }
+    }
 
-    /** Uploads a timestamped backup next to the shelf file; returns its remote path. */
     suspend fun uploadBackup(fileName: String, json: String): String = withContext(Dispatchers.IO) {
         val cfg = settings.webDav.value
         requireConfigured(cfg)
@@ -149,71 +202,16 @@ class WebDavSync(
         path
     }
 
-    suspend fun uploadOnly(): SyncResult = mutex.withLock {
-        withContext(Dispatchers.IO) {
-            val cfg = settings.webDav.value
-            requireConfigured(cfg)
-            val client = client(cfg)
-            client.ensureDir(DIR)
-            val remote = download(client) ?: SyncSnapshot()
-            val localBooks = books.shelfList()
-            val localRemoved = settings.webDavRemovals()
-            // Keep remote removals that are still newer; overlay local shelf as source of truth for books list.
-            val snapshot = SyncSnapshot(
-                updatedAt = System.currentTimeMillis(),
-                books = localBooks.map { it.toSync() },
-                removed = mergeRemovals(localRemoved, remote.removed, localBooks.map { it.bookUrl }.toSet()),
-            )
-            upload(client, snapshot)
-            settings.clearWebDavRemovals(snapshot.removed.map { it.bookUrl }.toSet())
-            // Local sources overwrite the cloud list, keeping still-relevant remote tombstones.
-            val local = localSourceSnapshot()
-            val remoteSources = downloadSources(client) ?: SourceSnapshot()
-            val present = local.sources.map { it.url }.toSet()
-            uploadSources(
-                client,
-                local.copy(
-                    removed = mergeRemovals(local.removed, remoteSources.removed, present),
-                    subscriptions = mergeSubscriptions(local.subscriptions, remoteSources.subscriptions),
-                ),
-            )
-            settings.touchWebDavSync(System.currentTimeMillis())
-            SyncResult(
-                snapshot.books.size, 0, snapshot.books.size,
-                "已上传书架 ${snapshot.books.size} 本、${local.sources.size} 个书源",
-            )
-        }
-    }
-
-    suspend fun downloadOnly(): SyncResult = mutex.withLock {
-        withContext(Dispatchers.IO) {
-            val cfg = settings.webDav.value
-            requireConfigured(cfg)
-            val client = client(cfg)
-            val remote = download(client) ?: throw WebDavException("云端尚无书架数据")
-            val localBooks = books.shelfList()
-            val localRemoved = settings.webDavRemovals()
-            val merged = merge(localBooks, localRemoved, remote)
-            applyLocal(merged)
-            val sourceCount = syncSources(client, upload = false)
-            settings.touchWebDavSync(System.currentTimeMillis())
-            SyncResult(0, remote.books.size, merged.books.size, "已下载并合并 ${merged.books.size} 本、$sourceCount 个书源")
-        }
-    }
-
-    /** Debounced progress upload after reading; no-op if auto sync off. */
-    suspend fun pushProgressIfNeeded() {
-        val cfg = settings.webDav.value
-        if (!cfg.enabled || !cfg.autoSync || cfg.url.isBlank()) return
-        runCatching { sync() }
-    }
-
-    suspend fun noteRemoval(bookUrl: String) {
-        settings.addWebDavRemoval(bookUrl, System.currentTimeMillis())
-        val cfg = settings.webDav.value
-        if (cfg.enabled && cfg.autoSync && cfg.url.isNotBlank()) {
-            runCatching { sync() }
-        }
+    /** Fetch a missing local content blob by hash when opening a book. */
+    suspend fun ensureBlob(hash: String): Boolean = withContext(Dispatchers.IO) {
+        val local = library.contentFileForHash(hash)
+        if (local.isFile && local.length() > 0) return@withContext true
+        if (!configured()) return@withContext false
+        val client = client()
+        val bytes = client.getBytes("$BLOBS_DIR/$hash") ?: return@withContext false
+        local.parentFile?.mkdirs()
+        local.writeBytes(bytes)
+        true
     }
 
     private fun requireConfigured(cfg: WebDavSettings) {
@@ -224,64 +222,111 @@ class WebDavSync(
     private fun client(cfg: WebDavSettings = settings.webDav.value) =
         WebDavClient(cfg.url, cfg.username, cfg.password)
 
-    private fun download(client: WebDavClient): SyncSnapshot? {
-        val text = client.getText(FILE) ?: return null
-        return runCatching { gson.fromJson(text, SyncSnapshot::class.java) }
-            .getOrElse { throw WebDavException("云端书架 JSON 无法解析：${it.message}") }
+    private fun downloadLibrarySnapshot(client: WebDavClient): LibraryState? {
+        val text = client.getText(SNAPSHOT_FILE) ?: return null
+        return runCatching { LibraryCodec.stateFromJson(text) }
+            .getOrElse { throw WebDavException("云端快照无法解析：${it.message}") }
     }
 
-    private fun upload(client: WebDavClient, snapshot: SyncSnapshot) {
-        client.putText(FILE, gson.toJson(snapshot.copy(updatedAt = System.currentTimeMillis(), app = "ceres", version = 1)))
+    private fun downloadQueue(client: WebDavClient): List<Op> {
+        val text = client.getText(QUEUE_FILE) ?: return emptyList()
+        return runCatching { LibraryCodec.opsFromJson(text) }
+            .getOrElse { throw WebDavException("云端队列无法解析：${it.message}") }
     }
 
-    private fun downloadSources(client: WebDavClient): SourceSnapshot? {
-        val text = client.getText(SOURCES_FILE) ?: return null
-        return runCatching { gson.fromJson(text, SourceSnapshot::class.java) }
-            .getOrElse { throw WebDavException("云端书源 JSON 无法解析：${it.message}") }
+    private fun uploadLibrary(client: WebDavClient, snapshot: LibraryState, queue: List<Op>) {
+        client.putText(SNAPSHOT_FILE, LibraryCodec.stateToJson(snapshot))
+        client.putText(QUEUE_FILE, LibraryCodec.opsToJson(queue))
     }
 
-    private fun uploadSources(client: WebDavClient, snapshot: SourceSnapshot) {
-        client.putText(SOURCES_FILE, gson.toJson(snapshot.copy(updatedAt = System.currentTimeMillis(), app = "ceres", version = 1)))
+    private fun migrateLegacyShelf(client: WebDavClient): LibraryState {
+        val text = client.getText(LEGACY_FILE) ?: return LibraryState()
+        val legacy = runCatching { gson.fromJson(text, SyncSnapshot::class.java) }.getOrNull()
+            ?: return LibraryState()
+        val snaps = legacy.books.map { it.toSnap() }
+        return placeExisting(snaps, UUID.randomUUID().toString())
     }
 
-    private suspend fun applyLocal(snapshot: SyncSnapshot) {
-        val remoteUrls = snapshot.books.map { it.bookUrl }.toSet()
-        val removedUrls = snapshot.removed.map { it.bookUrl }.toSet()
-        for (sb in snapshot.books) {
-            val existing = books.get(sb.bookUrl)
-            val book = sb.toBook(existing)
-            book.inShelf = true
-            books.save(book)
+    private fun mergeQueues(remote: List<Op>, local: List<Op>): List<Op> {
+        val byTime = LinkedHashMap<Long, Op>()
+        for (op in remote.sortedBy { it.time }) byTime[op.time] = op
+        for (op in local.sortedBy { it.time }) {
+            val cur = byTime[op.time]
+            if (cur == null) byTime[op.time] = op
+            else if (op.resolution != null) byTime[op.time] = op
         }
-        // Removals: drop from shelf if still present.
-        for (url in removedUrls) {
-            if (url in remoteUrls) continue
-            val b = books.get(url) ?: continue
-            if (b.inShelf) books.delete(b)
+        return byTime.values.sortedBy { it.time }
+    }
+
+    private suspend fun uploadReferencedBlobs(client: WebDavClient) {
+        val hashes = linkedSetOf<String>()
+        for (book in library.currentState().books) {
+            localHashOf(book.id)?.let { hashes += it }
+        }
+        for (op in library.unpublishedOps()) {
+            if (op.type == Ops.INTRODUCE) localHashOf(op.card?.id.orEmpty())?.let { hashes += it }
+        }
+        for (hash in hashes) {
+            val file = library.contentFileForHash(hash)
+            if (!file.isFile) continue
+            val blobPath = "$BLOBS_DIR/$hash"
+            val existing = runCatching { client.probeLength(blobPath) }.getOrNull()
+            if (existing == file.length()) continue
+            val incoming = "$INCOMING_DIR/$hash"
+            client.putBytes(incoming, file.readBytes())
+            val len = client.probeLength(incoming) ?: continue
+            if (len != file.length()) throw WebDavException("上传校验失败：$hash（$len != ${file.length()}）")
+            client.putBytes(blobPath, file.readBytes())
+        }
+    }
+
+    private suspend fun downloadMissingBlobs(client: WebDavClient, snap: LibraryState, queue: List<Op>) {
+        val hashes = linkedSetOf<String>()
+        for (book in snap.books) localHashOf(book.id)?.let { hashes += it }
+        for (op in queue) if (op.type == Ops.INTRODUCE) localHashOf(op.card?.id.orEmpty())?.let { hashes += it }
+        for (hash in hashes) {
+            val file = library.contentFileForHash(hash)
+            if (file.isFile && file.length() > 0) continue
+            val bytes = client.getBytes("$BLOBS_DIR/$hash") ?: continue
+            file.parentFile?.mkdirs()
+            file.writeBytes(bytes)
         }
     }
 
     companion object {
         const val DIR = "ceres"
-        const val FILE = "ceres/bookshelf.json"
+        const val SNAPSHOT_FILE = "ceres/snapshot.json"
+        const val QUEUE_FILE = "ceres/queue.json"
+        const val BLOBS_DIR = "ceres/blobs"
+        const val INCOMING_DIR = "ceres/incoming"
+        const val LEGACY_FILE = "ceres/bookshelf.json"
         const val SOURCES_FILE = "ceres/sources.json"
         const val BACKUP_DIR = "ceres/backups"
         private const val REMOVAL_KEEP_MS = 90L * 24 * 3600 * 1000
 
-        /** Per source the newer change wins; a tombstone newer than the source's change deletes it. */
+        fun SyncBook.toSnap() = SnapBook(
+            id = bookUrl, origin = origin, originName = originName, name = name, author = author,
+            kind = kind, coverUrl = coverUrl, intro = intro, tocUrl = tocUrl,
+            latestChapterTitle = latestChapterTitle, wordCount = wordCount, score = score,
+            totalChapterNum = totalChapterNum, durChapterIndex = durChapterIndex, durChapterPos = durChapterPos,
+            durChapterTitle = durChapterTitle, durChapterTime = durChapterTime, addTime = addTime, variable = variable,
+        )
+
+        /** Kept for unit tests of the legacy merge helpers until those tests are rewritten. */
         fun mergeSources(local: SourceSnapshot, remote: SourceSnapshot): SourceSnapshot {
             val byUrl = LinkedHashMap<String, SyncSource>()
             for (s in remote.sources + local.sources) {
                 if (s.url.isBlank() || s.json.isBlank()) continue
                 val cur = byUrl[s.url]
-                // local comes second, so it wins ties
                 if (cur == null || s.updatedAt >= cur.updatedAt) byUrl[s.url] = s
             }
             val removed = mergeRemovals(local.removed, remote.removed, emptySet())
                 .associate { it.bookUrl to it.removedAt }.toMutableMap()
             val kept = byUrl.values.filter { s ->
                 val removedAt = removed[s.url] ?: return@filter true
-                if (removedAt >= s.updatedAt) false else { removed.remove(s.url); true }
+                if (removedAt >= s.updatedAt) false else {
+                    removed.remove(s.url); true
+                }
             }
             return SourceSnapshot(
                 updatedAt = System.currentTimeMillis(),
@@ -321,7 +366,6 @@ class WebDavSync(
             mergeRemovals(localRemoved, remote.removed, emptySet()).forEach {
                 removedMap[it.bookUrl] = it.removedAt
             }
-
             val bookMap = LinkedHashMap<String, Book>()
             for (b in localBooks) bookMap[b.bookUrl] = b.copy(inShelf = true)
             for (sb in remote.books) {
@@ -329,27 +373,19 @@ class WebDavSync(
                 val cur = bookMap[sb.bookUrl]
                 bookMap[sb.bookUrl] = if (cur == null) remoteBook else pickNewer(cur, remoteBook)
             }
-
             val now = System.currentTimeMillis()
             removedMap.entries.removeIf { (_, at) -> now - at > REMOVAL_KEEP_MS }
-
             val books = bookMap.values.filter { book ->
                 val removedAt = removedMap[book.bookUrl] ?: return@filter true
-                // Tombstone wins only if newer than progress / add time.
                 val stamp = maxOf(book.durChapterTime, book.addTime)
-                if (removedAt >= stamp) {
-                    false
-                } else {
-                    removedMap.remove(book.bookUrl)
-                    true
+                if (removedAt >= stamp) false else {
+                    removedMap.remove(book.bookUrl); true
                 }
             }.sortedByDescending { it.durChapterTime }
-
             return SyncSnapshot(
                 updatedAt = System.currentTimeMillis(),
                 books = books.map { it.toSync() },
-                removed = removedMap.map { SyncRemoval(it.key, it.value) }
-                    .sortedByDescending { it.removedAt },
+                removed = removedMap.map { SyncRemoval(it.key, it.value) }.sortedByDescending { it.removedAt },
             )
         }
 
@@ -363,7 +399,6 @@ class WebDavSync(
                 if (r.bookUrl.isBlank()) return@forEach
                 map[r.bookUrl] = maxOf(map[r.bookUrl] ?: 0L, r.removedAt)
             }
-            // Still on shelf → drop stale tombstone.
             presentUrls.forEach { map.remove(it) }
             val now = System.currentTimeMillis()
             return map.map { SyncRemoval(it.key, it.value) }

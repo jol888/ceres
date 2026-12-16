@@ -141,10 +141,15 @@ fun ShelfScreen(
                 }
                 add("清除已缓存正文" to { AppGraph.books.clearCache(book) })
             }
-            add("移出书架" to {
+            add("送出库" to {
                 scope.launch {
-                    AppGraph.webDav.noteRemoval(book.bookUrl)
-                    AppGraph.books.delete(book)
+                    AppGraph.library.append(
+                        app.ceres.reader.library.Op(
+                            time = System.currentTimeMillis(),
+                            type = app.ceres.reader.library.Ops.LEAVE,
+                            bookId = book.bookUrl,
+                        ),
+                    )
                 }
             })
         }

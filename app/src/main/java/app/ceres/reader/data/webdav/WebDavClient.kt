@@ -46,13 +46,46 @@ class WebDavClient(
     }
 
     fun putText(relative: String, body: String) {
+        putBytes(relative, body.toByteArray(Charsets.UTF_8), jsonType)
+    }
+
+    fun putBytes(relative: String, body: ByteArray, mediaType: okhttp3.MediaType = "application/octet-stream".toMediaType()) {
         val url = join(root, relative)
-        val reqBody = body.toRequestBody(jsonType)
+        val reqBody = body.toRequestBody(mediaType)
         request("PUT", url, reqBody).use { resp ->
             when (resp.code) {
                 in 200..299 -> Unit
                 401, 403 -> throw WebDavException("WebDAV 认证失败 (${resp.code})")
                 else -> throw WebDavException("上传失败 HTTP ${resp.code}：$url")
+            }
+        }
+    }
+
+    fun getBytes(relative: String): ByteArray? {
+        val url = join(root, relative)
+        return request("GET", url).use { resp ->
+            when (resp.code) {
+                200 -> resp.body.bytes()
+                404 -> null
+                401, 403 -> throw WebDavException("WebDAV 认证失败 (${resp.code})")
+                else -> throw WebDavException("下载失败 HTTP ${resp.code}：$url")
+            }
+        }
+    }
+
+    /** Content-Length when the server reports it; otherwise the downloaded size, or null if missing. */
+    fun probeLength(relative: String): Long? {
+        val url = join(root, relative)
+        return request("GET", url).use { resp ->
+            when (resp.code) {
+                200 -> {
+                    val declared = resp.header("Content-Length")?.toLongOrNull()
+                    val bytes = resp.body.bytes()
+                    declared ?: bytes.size.toLong()
+                }
+                404 -> null
+                401, 403 -> throw WebDavException("WebDAV 认证失败 (${resp.code})")
+                else -> throw WebDavException("探测失败 HTTP ${resp.code}：$url")
             }
         }
     }

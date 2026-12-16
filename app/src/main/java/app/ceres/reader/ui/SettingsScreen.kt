@@ -258,8 +258,8 @@ fun SettingsScreen(onBack: () -> Unit, openTransfer: () -> Unit) {
             SwitchRow(
                 "自动同步",
                 dav.autoSync,
-                "打开应用、阅读进度变化或移出书架后自动双向同步",
-            ) { v -> updateDav { it.copy(autoSync = v) } }
+                "已停用：按交接约定只在点「同步」时上传案头、架、进度、书源和本地阅读文件",
+            ) { v -> updateDav { it.copy(autoSync = false) } }
             if (dav.lastSyncAt > 0) {
                 Text(
                     "上次同步：${SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault()).format(Date(dav.lastSyncAt))}",
@@ -308,8 +308,8 @@ fun SettingsScreen(onBack: () -> Unit, openTransfer: () -> Unit) {
                 }
             }
             Text(
-                "双向同步按阅读时间合并进度；移出书架会写入墓碑以免其它设备拉回。仅上传会用本地书架覆盖云端书单。" +
-                    "书源一并同步到 ceres/sources.json，按修改时间合并。",
+                "同步会上传案头、架、进度、书源和本地阅读文件（按内容哈希）。云端是 snapshot.json 与 queue.json；" +
+                    "仅上传用本机结果覆盖云端，仅下载丢掉本机未发布操作并改用云端。交接时离开前点同步，到另一台再点同步。",
                 style = MaterialTheme.typography.bodySmall,
                 modifier = Modifier.padding(top = 8.dp),
             )

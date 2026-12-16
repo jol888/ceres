@@ -6,7 +6,12 @@ import android.provider.OpenableColumns
 import app.ceres.reader.data.model.Book
 import app.ceres.reader.data.model.BookChapter
 import app.ceres.reader.data.model.LOCAL_ORIGIN
+import app.ceres.reader.library.BookCard
+import app.ceres.reader.library.LibraryStore
+import app.ceres.reader.library.Op
+import app.ceres.reader.library.Ops
 import app.ceres.reader.util.htmlToParagraphs
+import app.ceres.reader.util.sha256
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.jsoup.Jsoup
@@ -15,10 +20,14 @@ import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
-import java.util.UUID
 import java.util.zip.ZipInputStream
 
-class LocalImporter(private val context: Context, private val books: BookRepository, private val db: AppDatabase) {
+class LocalImporter(
+    private val context: Context,
+    private val books: BookRepository,
+    private val db: AppDatabase,
+    private val library: LibraryStore,
+) {
 
     data class Parsed(val title: String, val author: String, val chapters: List<Pair<String, List<String>>>)
 
@@ -28,20 +37,50 @@ class LocalImporter(private val context: Context, private val books: BookReposit
             ?: error("无法读取文件")
         val parsed = if (name.endsWith(".epub", true)) parseEpub(bytes, name) else parseTxt(bytes, name)
         require(parsed.chapters.isNotEmpty()) { "没有解析到内容" }
-        val book = Book(
-            bookUrl = "local://${UUID.randomUUID()}",
+        val written = LocalContent.write(parsed.chapters)
+        val hash = sha256(written.bytes)
+        val id = localBookId(hash)
+        val now = System.currentTimeMillis()
+        library.contentFileForHash(hash).apply {
+            parentFile?.mkdirs()
+            writeBytes(written.bytes)
+        }
+        val chapterRows = written.spans.map {
+            BookChapter(
+                bookUrl = id,
+                index = it.index,
+                url = "local:${it.start}+${it.length}",
+                title = it.title,
+            )
+        }
+        db.chapterDao().replace(id, chapterRows)
+        val card = BookCard(
+            id = id,
+            origin = LOCAL_ORIGIN,
+            originName = "本地",
+            name = parsed.title,
+            author = parsed.author,
+            totalChapterNum = parsed.chapters.size,
+            latestChapterTitle = parsed.chapters.last().first,
+            addTime = now,
+        )
+        val conflict = library.append(
+            Op(time = now, type = Ops.INTRODUCE, card = card, chapters = written.spans),
+        )
+        if (conflict != null) error(conflict.reason)
+        books.get(id) ?: Book(
+            bookUrl = id,
             origin = LOCAL_ORIGIN,
             originName = "本地",
             name = parsed.title,
             author = parsed.author,
             inShelf = true,
+            onDesk = true,
+            deskEnteredAt = now,
             totalChapterNum = parsed.chapters.size,
             latestChapterTitle = parsed.chapters.last().first,
+            addTime = now,
         )
-        val chapters = books.writeLocalContent(book, parsed.chapters)
-        db.bookDao().upsert(book)
-        db.chapterDao().replace(book.bookUrl, chapters)
-        book
     }
 
     private fun displayName(uri: Uri): String {
@@ -104,8 +143,9 @@ class LocalImporter(private val context: Context, private val books: BookReposit
             val chapters = ArrayList<Pair<String, List<String>>>()
             if (headings >= 2) {
                 sections.forEach { (heading, body) ->
-                    if (heading == null) { if (body.isNotEmpty()) chapters.add("前言" to body) }
-                    else chapters.add(heading to body)
+                    if (heading == null) {
+                        if (body.isNotEmpty()) chapters.add("前言" to body)
+                    } else chapters.add(heading to body)
                 }
             } else {
                 var buf = ArrayList<String>()
@@ -143,7 +183,6 @@ class LocalImporter(private val context: Context, private val books: BookReposit
             val author = opf.selectFirst("metadata > dc|creator, creator")?.text().orEmpty()
             val manifest = opf.select("manifest > item").associate { it.attr("id") to it }
             val tocTitles = HashMap<String, String>()
-            // EPUB3 nav document
             manifest.values.firstOrNull { it.attr("properties").contains("nav") }?.let { nav ->
                 val path = resolve(opfDir, nav.attr("href"))
                 val navDir = path.substringBeforeLast('/', "").let { if (it.isEmpty()) "" else "$it/" }
@@ -151,7 +190,6 @@ class LocalImporter(private val context: Context, private val books: BookReposit
                     tocTitles.putIfAbsent(resolve(navDir, a.attr("href").substringBefore('#')), a.text().trim())
                 }
             }
-            // EPUB2 NCX
             val ncxId = opf.selectFirst("spine")?.attr("toc").orEmpty()
             manifest[ncxId]?.let { ncx ->
                 val path = resolve(opfDir, ncx.attr("href"))

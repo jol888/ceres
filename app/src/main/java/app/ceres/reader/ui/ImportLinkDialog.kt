@@ -4,6 +4,7 @@ import android.widget.Toast
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.platform.LocalContext
 import app.ceres.reader.AppGraph
+import app.ceres.reader.library.SourceOps
 import app.ceres.reader.util.ImportLink
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -19,7 +20,7 @@ fun ImportLinkDialog(link: ImportLink, onDismiss: () -> Unit) {
         confirm = "导入",
         onConfirm = {
             AppGraph.appScope.launch {
-                val msg = runCatching { AppGraph.sources.importFromUrl(link.src) }
+                val msg = runCatching { SourceOps.import { AppGraph.sources.importFromUrl(link.src) } }
                     .fold({ "导入 $it 个书源" }, { "导入失败：${it.message}" })
                 withContext(Dispatchers.Main) { Toast.makeText(context, msg, Toast.LENGTH_LONG).show() }
             }

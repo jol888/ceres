@@ -324,12 +324,11 @@ private fun ReaderMenu(
                 .background(LocalPalette.current.paper)
         ) {
             Row(Modifier.padding(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                Action("‹ 返回", onBack)
+                Action("案头", onBack)
                 Text(
                     ui.bookName, style = MaterialTheme.typography.titleMedium, maxLines = 1,
                     overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f),
                 )
-                if (!ui.inShelf) Action("加书架") { vm.addToShelf() }
                 Action("重新获取") { vm.reloadChapter(); onClose() }
             }
             HorizontalDivider(color = LocalPalette.current.ink)

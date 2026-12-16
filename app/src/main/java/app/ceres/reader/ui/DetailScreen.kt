@@ -28,7 +28,11 @@ import app.ceres.reader.AppGraph
 import app.ceres.reader.data.model.Book
 import app.ceres.reader.data.model.BookChapter
 import app.ceres.reader.data.model.bookStats
+import app.ceres.reader.library.Op
+import app.ceres.reader.library.Ops
+import app.ceres.reader.library.toCard
 import coil3.compose.AsyncImage
+import androidx.compose.runtime.rememberCoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -62,23 +66,52 @@ class DetailViewModel(private val bookUrl: String) : ViewModel() {
         }
     }
 
-    fun toggleShelf() {
-        val book = state.value.book ?: return
-        val updated = book.copy(inShelf = !book.inShelf)
+    fun reload() {
         viewModelScope.launch {
-            if (!updated.inShelf) AppGraph.webDav.noteRemoval(book.bookUrl)
-            AppGraph.books.save(updated)
-            state.update { it.copy(book = updated) }
+            state.update { it.copy(book = AppGraph.books.get(bookUrl)) }
         }
+    }
+
+    suspend fun takeToDesk(): Boolean {
+        val book = state.value.book ?: return false
+        val conflict = AppGraph.library.append(
+            Op(time = System.currentTimeMillis(), type = Ops.TAKE, bookId = book.bookUrl, card = book.toCard()),
+        )
+        reload()
+        return conflict == null
+    }
+
+    suspend fun focusOnDesk(): Boolean {
+        val book = state.value.book ?: return false
+        val conflict = AppGraph.library.append(
+            Op(time = System.currentTimeMillis(), type = Ops.FOCUS, bookId = book.bookUrl),
+        )
+        reload()
+        return conflict == null
+    }
+
+    suspend fun leaveLibrary(): Boolean {
+        val book = state.value.book ?: return false
+        val conflict = AppGraph.library.append(
+            Op(time = System.currentTimeMillis(), type = Ops.LEAVE, bookId = book.bookUrl),
+        )
+        reload()
+        return conflict == null
     }
 }
 
 @Composable
-fun DetailScreen(bookUrl: String, onBack: () -> Unit, openReader: (Int?) -> Unit) {
+fun DetailScreen(
+    bookUrl: String,
+    onBack: () -> Unit,
+    openReader: (Int?) -> Unit,
+    openShelvesForPut: () -> Unit,
+) {
     val vm: DetailViewModel = viewModel(key = bookUrl) { DetailViewModel(bookUrl) }
     val state by vm.state.collectAsState()
     val book = state.book
     var showAllIntro by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
 
     Screen(title = book?.name ?: "详情", onBack = onBack, actions = {
         if (book != null && !book.isLocal) Action("刷新") { vm.refresh() }
@@ -104,7 +137,9 @@ fun DetailScreen(bookUrl: String, onBack: () -> Unit, openReader: (Int?) -> Unit
                         Text("来源：${book.originName}", style = MaterialTheme.typography.bodySmall)
                         book.kind?.takeIf { it.isNotBlank() }?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                         bookStats(book.score, book.wordCount)?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-                        book.latestChapterTitle?.let { Text("最新：$it", style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                        book.latestChapterTitle?.let {
+                            Text("最新：$it", style = MaterialTheme.typography.bodySmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                     }
                 }
             }
@@ -115,12 +150,50 @@ fun DetailScreen(bookUrl: String, onBack: () -> Unit, openReader: (Int?) -> Unit
                         .padding(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    InkButton(
-                        if (book.durChapterTitle != null) "继续阅读" else "开始阅读",
-                        enabled = state.chapters.isNotEmpty(),
-                    ) { openReader(null) }
-                    InkButton(if (book.inShelf) "移出书架" else "加入书架") { vm.toggleShelf() }
-                    if (!book.isLocal && state.chapters.isNotEmpty()) {
+                    when {
+                        !book.inShelf -> {
+                            InkButton("拿到案头", enabled = state.chapters.isNotEmpty()) {
+                                scope.launch {
+                                    if (vm.takeToDesk()) openReader(null)
+                                }
+                            }
+                            InkButton("放到架上") { openShelvesForPut() }
+                        }
+                        book.onDesk -> {
+                            InkButton(
+                                if (book.durChapterTitle != null) "继续阅读" else "开始阅读",
+                                enabled = state.chapters.isNotEmpty(),
+                            ) {
+                                scope.launch {
+                                    if (vm.focusOnDesk()) openReader(null)
+                                }
+                            }
+                            InkButton("放到架上") { openShelvesForPut() }
+                            InkButton("送出库") {
+                                scope.launch {
+                                    if (vm.leaveLibrary()) onBack()
+                                }
+                            }
+                        }
+                        else -> {
+                            InkButton("拿到案头", enabled = state.chapters.isNotEmpty()) {
+                                scope.launch {
+                                    if (vm.takeToDesk()) openReader(null)
+                                }
+                            }
+                            InkButton("换架") { openShelvesForPut() }
+                            InkButton("送出库") {
+                                scope.launch {
+                                    if (vm.leaveLibrary()) onBack()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (!book.isLocal && state.chapters.isNotEmpty() && book.inShelf) {
+                item {
+                    Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
                         InkButton("缓存全部") { AppGraph.cache.download(book, 0, null) }
                     }
                 }
@@ -149,8 +222,20 @@ fun DetailScreen(bookUrl: String, onBack: () -> Unit, openReader: (Int?) -> Unit
             itemsIndexed(state.chapters, key = { _, c -> c.index }) { i, c ->
                 ListRow(
                     title = c.title,
-                    trailing = if (i == book.durChapterIndex && book.durChapterTitle != null) "读到这里" else null,
-                ) { openReader(i) }
+                    onClick = {
+                        scope.launch {
+                            when {
+                                !book.inShelf || (!book.onDesk && book.shelfId != null) -> {
+                                    if (vm.takeToDesk()) openReader(i)
+                                }
+                                book.onDesk -> {
+                                    if (vm.focusOnDesk()) openReader(i)
+                                }
+                                else -> openReader(i)
+                            }
+                        }
+                    },
+                )
             }
         }
     }

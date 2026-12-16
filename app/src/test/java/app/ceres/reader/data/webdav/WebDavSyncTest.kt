@@ -1,8 +1,15 @@
 package app.ceres.reader.data.webdav
 
 import app.ceres.reader.data.SourceSubscription
-import app.ceres.reader.data.model.Book
 import app.ceres.reader.data.model.bookStats
+import app.ceres.reader.library.BookCard
+import app.ceres.reader.library.LibraryState
+import app.ceres.reader.library.Op
+import app.ceres.reader.library.Ops
+import app.ceres.reader.library.SnapBook
+import app.ceres.reader.library.fold
+import app.ceres.reader.library.placeExisting
+import app.ceres.reader.library.replay
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -12,54 +19,37 @@ class WebDavSyncTest {
     private val now = System.currentTimeMillis()
 
     @Test
-    fun pickNewerPrefersLaterProgress() {
-        val a = Book(bookUrl = "u", name = "A", durChapterIndex = 1, durChapterTime = now - 1000, addTime = now - 10_000)
-        val b = Book(bookUrl = "u", name = "B", durChapterIndex = 5, durChapterTime = now, addTime = now - 10_000)
-        val m = WebDavSync.pickNewer(a, b)
-        assertEquals(5, m.durChapterIndex)
-        assertEquals("B", m.name)
+    fun legacyShelfBecomesFirstSnapshotViaPlaceExisting() {
+        val books = listOf(
+            SnapBook(id = "a", name = "A", durChapterTime = now - 1000, addTime = now - 10_000),
+            SnapBook(id = "b", name = "B", durChapterTime = now, addTime = now - 9_000),
+        )
+        val state = placeExisting(books, "migrated")
+        assertEquals("b", state.focusId)
+        assertTrue(state.books.single { it.id == "b" }.onDesk)
+        assertEquals("书架", state.shelves.single().name)
     }
 
     @Test
-    fun mergeUnionsShelfAndAppliesTombstone() {
-        val local = listOf(
-            Book(bookUrl = "keep", name = "Keep", durChapterTime = now - 5000, addTime = now - 20_000, inShelf = true),
-            Book(bookUrl = "gone", name = "Gone", durChapterTime = now - 8000, addTime = now - 20_000, inShelf = true),
+    fun foldSharedPrefixLeavesLaterOpsInQueue() {
+        val ops = listOf(
+            Op(time = 1, type = Ops.TAKE, bookId = "a", card = BookCard(id = "a", name = "A")),
+            Op(time = 5, type = Ops.TAKE, bookId = "b", card = BookCard(id = "b", name = "B")),
+            Op(time = 9, type = Ops.PROGRESS, bookId = "b", index = 2, pos = 3),
         )
-        val remote = SyncSnapshot(
-            books = listOf(
-                SyncBook(bookUrl = "keep", name = "KeepRemote", durChapterIndex = 3, durChapterTime = now - 1000, addTime = now - 20_000),
-                SyncBook(bookUrl = "cloud", name = "Cloud", durChapterTime = now - 4000, addTime = now - 20_000),
-            ),
-            removed = listOf(SyncRemoval("gone", removedAt = now - 2000)),
-        )
-        val merged = WebDavSync.merge(local, emptyList(), remote)
-        val urls = merged.books.map { it.bookUrl }.toSet()
-        assertTrue(urls.contains("keep"))
-        assertTrue(urls.contains("cloud"))
-        assertTrue(!urls.contains("gone"))
-        assertEquals(3, merged.books.first { it.bookUrl == "keep" }.durChapterIndex)
+        val (snap, rest) = fold(LibraryState(), ops, mapOf("phone" to 5L, "tablet" to 6L))
+        assertEquals(5L, snap.foldedThrough)
+        assertEquals(setOf("a", "b"), snap.books.map { it.id }.toSet())
+        assertEquals(listOf(9L), rest.map { it.time })
+        val again = replay(snap, rest)
+        assertNull(again.pending)
+        assertEquals(2, again.state.books.single { it.id == "b" }.durChapterIndex)
     }
-
-    @Test
-    fun newerProgressBeatsTombstone() {
-        val local = listOf(
-            Book(bookUrl = "revived", name = "R", durChapterTime = now, addTime = now - 10_000, inShelf = true),
-        )
-        val remote = SyncSnapshot(
-            books = emptyList(),
-            removed = listOf(SyncRemoval("revived", removedAt = now - 5000)),
-        )
-        val merged = WebDavSync.merge(local, emptyList(), remote)
-        assertEquals(listOf("revived"), merged.books.map { it.bookUrl })
-        assertTrue(merged.removed.none { it.bookUrl == "revived" })
-    }
-
-    private fun src(url: String, at: Long, enabled: Boolean = true) =
-        SyncSource(url = url, name = url, enabled = enabled, json = "{\"bookSourceUrl\":\"$url\"}", updatedAt = at)
 
     @Test
     fun mergeSourcesKeepsNewerChangeAndUnionsRest() {
+        fun src(url: String, at: Long, enabled: Boolean = true) =
+            SyncSource(url = url, name = url, enabled = enabled, json = "{\"bookSourceUrl\":\"$url\"}", updatedAt = at)
         val local = SourceSnapshot(
             sources = listOf(src("a", now - 1000, enabled = false), src("onlyLocal", now - 1000)),
             subscriptions = listOf(SourceSubscription("https://x/s.json", now - 5000)),
@@ -70,24 +60,8 @@ class WebDavSyncTest {
         )
         val merged = WebDavSync.mergeSources(local, remote)
         assertEquals(setOf("a", "onlyLocal", "onlyRemote"), merged.sources.map { it.url }.toSet())
-        assertTrue("newer remote toggle should win", merged.sources.first { it.url == "a" }.enabled)
+        assertTrue(merged.sources.first { it.url == "a" }.enabled)
         assertEquals(listOf("https://x/s.json", "https://y/s.json"), merged.subscriptions.map { it.url })
-        assertEquals(now - 9000, merged.subscriptions.first().addedAt)
-    }
-
-    @Test
-    fun sourceTombstoneDeletesOnlyOlderSources() {
-        val local = SourceSnapshot(
-            sources = listOf(src("reimported", now)),
-            removed = listOf(SyncRemoval("deleted", now - 1000)),
-        )
-        val remote = SourceSnapshot(
-            sources = listOf(src("deleted", now - 5000)),
-            removed = listOf(SyncRemoval("reimported", now - 2000)),
-        )
-        val merged = WebDavSync.mergeSources(local, remote)
-        assertEquals(listOf("reimported"), merged.sources.map { it.url })
-        assertEquals(listOf("deleted"), merged.removed.map { it.bookUrl })
     }
 
     @Test

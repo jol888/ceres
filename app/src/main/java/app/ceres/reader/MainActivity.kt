@@ -24,20 +24,22 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import app.ceres.reader.ui.CeresTheme
+import app.ceres.reader.ui.DeskScreen
 import app.ceres.reader.ui.DetailScreen
 import app.ceres.reader.ui.ExploreScreen
 import app.ceres.reader.ui.ImportLinkDialog
-import app.ceres.reader.util.BookIdLink
-import app.ceres.reader.util.ImportLink
 import app.ceres.reader.ui.LocalPalette
 import app.ceres.reader.ui.SearchScreen
 import app.ceres.reader.ui.SettingsScreen
-import app.ceres.reader.ui.ShelfScreen
+import app.ceres.reader.ui.ShelfBooksScreen
+import app.ceres.reader.ui.ShelvesScreen
 import app.ceres.reader.ui.SourceDebugScreen
 import app.ceres.reader.ui.SourceLoginScreen
 import app.ceres.reader.ui.SourcesScreen
 import app.ceres.reader.ui.TransferScreen
 import app.ceres.reader.ui.reader.ReaderScreen
+import app.ceres.reader.util.BookIdLink
+import app.ceres.reader.util.ImportLink
 
 class MainActivity : ComponentActivity() {
 
@@ -51,12 +53,6 @@ class MainActivity : ComponentActivity() {
 
     private var importLink by mutableStateOf<ImportLink?>(null)
     private var sharedBookId by mutableStateOf<String?>(null)
-
-    override fun onStart() {
-        super.onStart()
-        // Pull progress read on other devices as soon as the app comes back (auto sync only).
-        AppGraph.scheduleProgressSync(delayMs = 0)
-    }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
@@ -106,20 +102,57 @@ class MainActivity : ComponentActivity() {
 
                 NavHost(
                     navController = nav,
-                    startDestination = "shelf",
+                    startDestination = "desk",
                     enterTransition = { EnterTransition.None },
                     exitTransition = { ExitTransition.None },
                     popEnterTransition = { EnterTransition.None },
                     popExitTransition = { ExitTransition.None },
                 ) {
-                    composable("shelf") {
-                        ShelfScreen(
+                    composable("desk") {
+                        DeskScreen(
                             openReader = { reader(it.bookUrl) },
-                            openDetail = { nav.navigate("detail/${Uri.encode(it.bookUrl)}") },
+                            openShelves = { putId ->
+                                if (putId == null) nav.navigate("shelves")
+                                else nav.navigate("shelves?put=${Uri.encode(putId)}")
+                            },
                             openSearch = { nav.navigate("search") },
+                            openExplore = { nav.navigate("explore") },
                             openSources = { nav.navigate("sources") },
                             openSettings = { nav.navigate("settings") },
-                            openExplore = { nav.navigate("explore") },
+                        )
+                    }
+                    composable(
+                        "shelves?put={put}",
+                        arguments = listOf(navArgument("put") { type = NavType.StringType; nullable = true; defaultValue = null }),
+                    ) { entry ->
+                        val put = entry.arguments?.getString("put")
+                        ShelvesScreen(
+                            putBookId = put,
+                            onBack = { nav.popBackStack() },
+                            openShelf = { nav.navigate("shelf/${Uri.encode(it)}") },
+                            openReader = { reader(it.bookUrl) },
+                            openDetail = { nav.navigate("detail/${Uri.encode(it.bookUrl)}") },
+                        )
+                    }
+                    composable("shelves") {
+                        ShelvesScreen(
+                            putBookId = null,
+                            onBack = { nav.popBackStack() },
+                            openShelf = { nav.navigate("shelf/${Uri.encode(it)}") },
+                            openReader = { reader(it.bookUrl) },
+                            openDetail = { nav.navigate("detail/${Uri.encode(it.bookUrl)}") },
+                        )
+                    }
+                    composable("shelf/{id}") { entry ->
+                        val id = entry.arguments?.getString("id").orEmpty()
+                        ShelfBooksScreen(
+                            shelfId = id,
+                            onBack = { nav.popBackStack() },
+                            openReader = { reader(it.bookUrl) },
+                            openDetail = { nav.navigate("detail/${Uri.encode(it.bookUrl)}") },
+                            openShelvesForMove = { bookId ->
+                                nav.navigate("shelves?put=${Uri.encode(bookId)}")
+                            },
                         )
                     }
                     composable("explore") {
@@ -136,7 +169,12 @@ class MainActivity : ComponentActivity() {
                     }
                     composable("detail/{url}") { entry ->
                         val url = entry.arguments?.getString("url").orEmpty()
-                        DetailScreen(url, onBack = { nav.popBackStack() }, openReader = { reader(url, it) })
+                        DetailScreen(
+                            url,
+                            onBack = { nav.popBackStack() },
+                            openReader = { reader(url, it) },
+                            openShelvesForPut = { nav.navigate("shelves?put=${Uri.encode(url)}") },
+                        )
                     }
                     composable(
                         "reader/{url}?index={index}",
@@ -144,7 +182,9 @@ class MainActivity : ComponentActivity() {
                     ) { entry ->
                         val url = entry.arguments?.getString("url").orEmpty()
                         val index = entry.arguments?.getInt("index")?.takeIf { it >= 0 }
-                        ReaderScreen(url, index, onBack = { nav.popBackStack() })
+                        ReaderScreen(url, index, onBack = {
+                            nav.popBackStack("desk", inclusive = false)
+                        })
                     }
                     composable("sources") {
                         SourcesScreen(
@@ -171,7 +211,7 @@ class MainActivity : ComponentActivity() {
                         runCatching { AppGraph.books.importFanqie(id) }
                             .onSuccess {
                                 Toast.makeText(ctx, "已加入《${it.name}》", Toast.LENGTH_SHORT).show()
-                                nav.navigate("detail/${Uri.encode(it.bookUrl)}")
+                                reader(it.bookUrl)
                             }
                             .onFailure { Toast.makeText(ctx, "导入失败：${it.message}", Toast.LENGTH_LONG).show() }
                         sharedBookId = null

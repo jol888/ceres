@@ -212,7 +212,6 @@ class ReaderViewModel(private val bookUrl: String, private val startIndex: Int?)
         val title = chapters.getOrNull(u.chapterIndex)?.title
         viewModelScope.launch {
             books.saveProgress(b, u.chapterIndex, page.startPos, title)
-            AppGraph.scheduleProgressSync()
         }
     }
 
