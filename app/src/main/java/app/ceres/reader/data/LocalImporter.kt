@@ -11,6 +11,7 @@ import app.ceres.reader.library.LibraryStore
 import app.ceres.reader.library.LocalSpan
 import app.ceres.reader.library.Op
 import app.ceres.reader.library.Ops
+import app.ceres.reader.library.toCard
 import app.ceres.reader.util.htmlToParagraphs
 import app.ceres.reader.util.sha256
 import kotlinx.coroutines.Dispatchers
@@ -51,6 +52,7 @@ class LocalImporter(
     /**
      * Re-cut chapters of an existing local TXT using [pattern] (blank = built-in).
      * Does not change the content file or its hash — only the chapter table and a per-book variable.
+     * In-library books emit a META op so the other device gets the same table after sync.
      */
     suspend fun resplit(bookUrl: String, pattern: String): Book = withContext(Dispatchers.IO) {
         val book = books.get(bookUrl) ?: error("书不存在")
@@ -68,12 +70,26 @@ class LocalImporter(
                 title = it.title,
             )
         }
-        db.chapterDao().replace(bookUrl, rows)
         val trimmed = pattern.trim()
         book.putVariable(VAR_TXT_CHAPTER_REGEX, trimmed.ifEmpty { null })
         book.totalChapterNum = rows.size
         book.latestChapterTitle = rows.lastOrNull()?.title
         book.durChapterIndex = book.durChapterIndex.coerceIn(0, (rows.size - 1).coerceAtLeast(0))
+        if (book.inShelf) {
+            val conflict = library.append(
+                Op(
+                    time = System.currentTimeMillis(),
+                    type = Ops.META,
+                    bookId = bookUrl,
+                    card = book.toCard(),
+                    variable = book.variable,
+                    chapters = indexed.spans,
+                ),
+            )
+            if (conflict != null) error(conflict.reason)
+            return@withContext books.get(bookUrl) ?: book
+        }
+        db.chapterDao().replace(bookUrl, rows)
         books.save(book)
         book
     }

@@ -6,6 +6,7 @@ import app.ceres.reader.AppGraph
 import app.ceres.reader.data.ReaderSettings
 import app.ceres.reader.data.model.Book
 import app.ceres.reader.data.model.BookChapter
+import app.ceres.reader.data.model.autoIndentEnabled
 import app.ceres.reader.source.ReviewItem
 import app.ceres.reader.source.ReviewSummary
 import kotlinx.coroutines.CancellationException
@@ -51,6 +52,7 @@ class ReaderViewModel(private val bookUrl: String, private val startIndex: Int?)
 
     val ui = MutableStateFlow(ReaderUi())
     val review = MutableStateFlow<ReviewSheetState?>(null)
+    val autoIndent = MutableStateFlow(true)
 
     private var book: Book? = null
     var chapters: List<BookChapter> = emptyList()
@@ -79,6 +81,7 @@ class ReaderViewModel(private val bookUrl: String, private val startIndex: Int?)
                 return@launch
             }
             book = b
+            autoIndent.value = b.autoIndentEnabled()
             ui.update { it.copy(bookName = b.name, inShelf = b.inShelf) }
             var list = books.chapters(bookUrl)
             if (list.isEmpty()) {
@@ -169,7 +172,7 @@ class ReaderViewModel(private val bookUrl: String, private val startIndex: Int?)
         }
         val s = settings
         val pages = withContext(Dispatchers.Default) {
-            Paginator.paginate(cur.title, cur.paragraphs, cur.summary.counts, sp, s)
+            Paginator.paginate(cur.title, cur.paragraphs, cur.summary.counts, sp, s, autoIndent.value)
         }
         val index = when (target) {
             Target.Start -> 0
@@ -191,7 +194,27 @@ class ReaderViewModel(private val bookUrl: String, private val startIndex: Int?)
      */
     private suspend fun followSyncedProgress(b: Book) {
         books.observe(bookUrl).collect { latest ->
-            if (latest == null || latest.durChapterTime <= b.durChapterTime || chapters.isEmpty()) return@collect
+            if (latest == null || chapters.isEmpty()) return@collect
+            if (latest.variable != b.variable) {
+                b.variable = latest.variable
+                val indent = latest.autoIndentEnabled()
+                if (indent != autoIndent.value) {
+                    autoIndent.value = indent
+                    relayout(currentPos())
+                }
+            }
+            val list = books.chapters(bookUrl)
+            if (list.isNotEmpty() && list != chapters) {
+                chapters = list
+                b.durChapterIndex = latest.durChapterIndex
+                b.durChapterPos = latest.durChapterPos
+                b.durChapterTitle = latest.durChapterTitle
+                b.durChapterTime = latest.durChapterTime
+                val index = latest.durChapterIndex.coerceIn(0, list.lastIndex)
+                open(index, Target.Pos(latest.durChapterPos))
+                return@collect
+            }
+            if (latest.durChapterTime <= b.durChapterTime) return@collect
             b.durChapterIndex = latest.durChapterIndex
             b.durChapterPos = latest.durChapterPos
             b.durChapterTitle = latest.durChapterTitle
@@ -270,6 +293,16 @@ class ReaderViewModel(private val bookUrl: String, private val startIndex: Int?)
                     ui.update { it.copy(chapterCount = list.size) }
                 }
                 .onFailure { e -> ui.update { it.copy(error = "刷新目录失败：${e.message}") } }
+        }
+    }
+
+    fun setAutoIndent(enabled: Boolean) {
+        if (autoIndent.value == enabled) return
+        viewModelScope.launch {
+            val updated = books.setAutoIndent(bookUrl, enabled) ?: return@launch
+            book?.variable = updated.variable
+            autoIndent.value = enabled
+            relayout(currentPos())
         }
     }
 

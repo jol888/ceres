@@ -2,6 +2,8 @@ package app.ceres.reader.data
 
 import app.ceres.reader.data.model.Book
 import app.ceres.reader.data.model.BookChapter
+import app.ceres.reader.data.model.VAR_AUTO_INDENT
+import app.ceres.reader.data.model.autoIndentEnabled
 import app.ceres.reader.source.ReviewLoader
 import app.ceres.reader.source.ReviewPage
 import app.ceres.reader.source.ReviewSummary
@@ -60,6 +62,26 @@ class BookRepository(
 
     /** Optional hook so [LibraryStore] can coalesce progress into the op queue. */
     var onProgress: (suspend (Book, Int, Int, String?, Long) -> Unit)? = null
+
+    /**
+     * Per-book first-line indent. Writes [Book.variable] and, when the book is in the library,
+     * a META op so the next sync carries the change.
+     */
+    suspend fun setAutoIndent(bookUrl: String, enabled: Boolean): Book? {
+        val book = get(bookUrl) ?: return null
+        if (book.autoIndentEnabled() == enabled) return book
+        book.putVariable(VAR_AUTO_INDENT, if (enabled) "1" else "0")
+        val hook = onMeta
+        if (book.inShelf && hook != null) {
+            hook(book)
+        } else {
+            save(book)
+        }
+        return get(bookUrl) ?: book
+    }
+
+    /** Optional hook so [app.ceres.reader.library.LibraryStore] can append a META op. */
+    var onMeta: (suspend (Book) -> Unit)? = null
 
     /** Optional hook to place a newly imported online book onto the desk through the op queue. */
     var onTake: (suspend (Book) -> Unit)? = null

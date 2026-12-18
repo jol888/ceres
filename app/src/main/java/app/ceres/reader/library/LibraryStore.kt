@@ -130,6 +130,9 @@ class LibraryStore(
         if (next.type == Ops.PROGRESS && next.bookId != null) {
             coalesceProgress(next.bookId)
         }
+        if (next.type == Ops.META && next.bookId != null) {
+            next = coalesceMeta(next)
+        }
         ops.upsert(OpEntity(next.time, LibraryCodec.opToJson(next)))
         return applyOne(next)
     }
@@ -225,6 +228,19 @@ class LibraryStore(
                 ops.delete(op.time)
             }
         }
+    }
+
+    private suspend fun coalesceMeta(next: Op): Op {
+        val bookId = next.bookId ?: return next
+        var merged = next
+        val existing = ops.all().map { LibraryCodec.opFromJson(it.json) }
+        for (op in existing.sortedBy { it.time }) {
+            if (op.type == Ops.META && op.bookId == bookId && op.resolution == null) {
+                merged = mergeMetaOps(op, merged)
+                ops.delete(op.time)
+            }
+        }
+        return merged
     }
 
     private suspend fun applyRest(after: Long): LibraryConflict? {

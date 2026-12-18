@@ -33,6 +33,7 @@ import app.ceres.reader.AppGraph
 import app.ceres.reader.data.LocalImporter
 import app.ceres.reader.data.model.Book
 import app.ceres.reader.data.model.BookChapter
+import app.ceres.reader.data.model.autoIndentEnabled
 import app.ceres.reader.data.model.bookStats
 import app.ceres.reader.library.Op
 import app.ceres.reader.library.Ops
@@ -214,6 +215,20 @@ fun DetailScreen(
                     }
                 }
             }
+            item {
+                Column(Modifier.padding(horizontal = 16.dp)) {
+                    SwitchRow(
+                        "段首缩进",
+                        book.autoIndentEnabled(),
+                        "只改这一本。没有缩进的段落前面加上两个全角空格；同步后另一台相同",
+                    ) { v ->
+                        scope.launch {
+                            AppGraph.books.setAutoIndent(book.bookUrl, v)
+                            vm.reload()
+                        }
+                    }
+                }
+            }
             if (book.isLocal) {
                 item {
                     Row(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
@@ -299,9 +314,9 @@ private fun ResplitDialog(initial: String, onDismiss: () -> Unit, onConfirm: (St
                     supportingText = {
                         Text(
                             when {
-                                text.isBlank() -> "留空用内置规则。只改这一本的目录，不改正文文件。"
+                                text.isBlank() -> "留空用内置规则。只改这一本的目录，同步后另一台相同。"
                                 !LocalImporter.isValidChapterRegex(text) -> "正则无效"
-                                else -> "整行匹配；标题最长 60 字。"
+                                else -> "整行匹配；标题最长 60 字。同步后另一台相同。"
                             },
                         )
                     },

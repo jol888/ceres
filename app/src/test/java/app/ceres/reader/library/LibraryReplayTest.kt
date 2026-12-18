@@ -1,5 +1,6 @@
 package app.ceres.reader.library
 
+import app.ceres.reader.util.parseStringMap
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -126,5 +127,85 @@ class LibraryReplayTest {
         val again = replay(state, ops)
         assertEquals(setOf("a", "b"), again.state.books.map { it.id }.toSet())
         assertNull(again.pending)
+    }
+
+    @Test
+    fun metaUpdatesIndentAndLaterProgressKeepsIt() {
+        val taken = replay(LibraryState(), listOf(Op(time = 1, type = Ops.TAKE, bookId = "a", card = card("a")))).state
+        val meta = Op(
+            time = 2,
+            type = Ops.META,
+            bookId = "a",
+            variable = """{"autoIndent":"0","note":"keep"}""",
+        )
+        val afterMeta = replay(taken, listOf(meta)).state
+        assertEquals("0", parseStringMap(afterMeta.books.single().variable)["autoIndent"])
+        val later = replay(
+            afterMeta,
+            listOf(Op(time = 3, type = Ops.PROGRESS, bookId = "a", index = 2, pos = 4, variable = """{"note":"page"}""")),
+        ).state
+        val vars = parseStringMap(later.books.single().variable)
+        assertEquals("0", vars["autoIndent"])
+        assertEquals("page", vars["note"])
+        assertEquals(2, later.books.single().durChapterIndex)
+    }
+
+    @Test
+    fun metaReplacesChapterTable() {
+        val first = listOf(LocalSpan(0, "一", 0, 4))
+        val recut = listOf(LocalSpan(0, "前言", 0, 2), LocalSpan(1, "卷一", 2, 2))
+        val intro = Op(time = 1, type = Ops.INTRODUCE, card = card("local:ab", "甲"), chapters = first)
+        val again = Op(time = 2, type = Ops.INTRODUCE, card = card("local:ab", "甲"), chapters = recut)
+        val kept = replay(LibraryState(), listOf(intro, again)).state
+        assertEquals(first, kept.localChapters["local:ab"])
+        val meta = Op(
+            time = 3,
+            type = Ops.META,
+            bookId = "local:ab",
+            variable = """{"txtChapterRegex":"^卷"}""",
+            chapters = recut,
+        )
+        val end = replay(kept, listOf(meta)).state
+        assertEquals(recut, end.localChapters["local:ab"])
+        assertEquals(2, end.books.single().totalChapterNum)
+        assertEquals("卷一", end.books.single().latestChapterTitle)
+        assertEquals("^卷", parseStringMap(end.books.single().variable)["txtChapterRegex"])
+    }
+
+    @Test
+    fun metaStopsWhenBookLeftLibrary() {
+        val taken = replay(LibraryState(), listOf(Op(time = 1, type = Ops.TAKE, bookId = "a", card = card("a")))).state
+        val left = replay(taken, listOf(Op(time = 2, type = Ops.LEAVE, bookId = "a"))).state
+        val stopped = replay(left, listOf(Op(time = 3, type = Ops.META, bookId = "a", variable = """{"autoIndent":"0"}""")))
+        assertEquals("这本书不在库里", stopped.reason)
+    }
+
+    @Test
+    fun laterMetaWinsAndMergeKeepsChapters() {
+        val first = listOf(LocalSpan(0, "一", 0, 4))
+        val recut = listOf(LocalSpan(0, "改", 0, 9))
+        val start = replay(
+            LibraryState(),
+            listOf(Op(time = 1, type = Ops.INTRODUCE, card = card("local:ab", "甲"), chapters = first)),
+        ).state
+        val resplit = Op(
+            time = 2,
+            type = Ops.META,
+            bookId = "local:ab",
+            variable = """{"txtChapterRegex":"^改"}""",
+            chapters = recut,
+        )
+        val indent = Op(
+            time = 3,
+            type = Ops.META,
+            bookId = "local:ab",
+            variable = """{"txtChapterRegex":"^改","autoIndent":"0"}""",
+        )
+        val merged = mergeMetaOps(resplit, indent)
+        assertEquals(recut, merged.chapters)
+        assertEquals("0", parseStringMap(merged.variable)["autoIndent"])
+        val end = replay(start, listOf(merged.copy(time = 3))).state
+        assertEquals(recut, end.localChapters["local:ab"])
+        assertEquals("0", parseStringMap(end.books.single().variable)["autoIndent"])
     }
 }

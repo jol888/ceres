@@ -70,6 +70,17 @@ object AppGraph {
                 ),
             )
         }
+        books.onMeta = { book ->
+            library.append(
+                Op(
+                    time = System.currentTimeMillis(),
+                    type = Ops.META,
+                    bookId = book.bookUrl,
+                    card = book.toCard(),
+                    variable = book.variable,
+                ),
+            )
+        }
         books.onTake = { book ->
             library.append(
                 Op(

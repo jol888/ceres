@@ -1,5 +1,12 @@
 package app.ceres.reader.library
 
+import app.ceres.reader.util.isJsonLike
+import app.ceres.reader.util.parseStringMap
+import app.ceres.reader.util.toJsonString
+
+/** Keys in [SnapBook.variable] that change only through [Ops.META], not progress. */
+val BOOK_META_KEYS = setOf("autoIndent", "txtChapterRegex")
+
 /** One library: shelves, the desk, focus, progress, and book sources. Replay is pure. */
 data class ShelfRec(val id: String, val name: String, val createdAt: Long)
 
@@ -88,7 +95,7 @@ data class LibraryState(
     val books: List<SnapBook> = emptyList(),
     val focusId: String? = null,
     val sources: List<SourceRec> = emptyList(),
-    /** Chapter tables survive leaving the library. The first introduction wins. */
+    /** Chapter tables survive leaving the library. The first introduction wins until a META replaces them. */
     val localChapters: Map<String, List<LocalSpan>> = emptyMap(),
     val foldedThrough: Long = 0,
     val watermarks: Map<String, Long> = emptyMap(),
@@ -111,6 +118,7 @@ object Ops {
     const val LEAVE = "leave"
     const val PROGRESS = "progress"
     const val INTRODUCE = "introduce"
+    const val META = "meta"
     const val IMPORT_SOURCE = "importSource"
     const val DELETE_SOURCE = "deleteSource"
     const val SET_SOURCE = "setSource"
@@ -168,6 +176,7 @@ fun Op.explain(): String {
         Ops.PUT, Ops.MOVE -> "把「$who」放到架上"
         Ops.LEAVE -> "把「$who」送出库"
         Ops.PROGRESS -> "记录「$who」的进度"
+        Ops.META -> "更新「$who」的元数据"
         Ops.IMPORT_SOURCE -> "导入书源"
         Ops.DELETE_SOURCE -> "删除书源"
         Ops.SET_SOURCE -> if (enabled) "启用书源" else "禁用书源"
@@ -199,6 +208,7 @@ private fun apply(state: LibraryState, op: Op, force: Boolean): Step = when (op.
     Ops.LEAVE -> leave(state, op, force)
     Ops.PROGRESS -> progress(state, op, force)
     Ops.INTRODUCE -> introduce(state, op)
+    Ops.META -> meta(state, op, force)
     Ops.IMPORT_SOURCE -> Step(importSources(state, op), null)
     Ops.DELETE_SOURCE -> Step(state.copy(sources = state.sources.filter { it.url != op.sourceUrl }), null)
     Ops.SET_SOURCE -> setSource(state, op, force)
@@ -320,6 +330,67 @@ private fun progress(state: LibraryState, op: Op, force: Boolean): Step {
     return Step(state.upsert(existing.withProgress(op)), null)
 }
 
+private fun meta(state: LibraryState, op: Op, force: Boolean): Step {
+    val id = op.bookId ?: op.card?.id ?: return Step(state, "没有书")
+    val existing = state.books.find { it.id == id }
+    val base = existing ?: run {
+        if (!force) return Step(state, "这本书不在库里")
+        val card = op.card ?: return Step(state, "没有这本书的信息")
+        card.toBook().onDesk(op.time, null)
+    }
+    var book = base.copy(variable = applyMetaKeys(base.variable, op.variable))
+    var next = state
+    val chapters = op.chapters
+    if (!chapters.isNullOrEmpty()) {
+        next = next.copy(localChapters = next.localChapters + (id to chapters))
+        book = book.copy(
+            totalChapterNum = chapters.size,
+            latestChapterTitle = chapters.last().title,
+            durChapterIndex = book.durChapterIndex.coerceIn(0, chapters.lastIndex),
+        )
+    }
+    if (existing == null) {
+        return Step(next.upsert(book).copy(focusId = id), null)
+    }
+    return Step(next.upsert(book), null)
+}
+
+/** Writes META keys from [incoming] onto [existing]; other variable keys stay. */
+fun applyMetaKeys(existing: String?, incoming: String?): String? {
+    if (incoming == null) return existing
+    val out = if (existing?.isJsonLike() == true) parseStringMap(existing).toMutableMap() else mutableMapOf()
+    val src = parseStringMap(incoming)
+    for (key in BOOK_META_KEYS) {
+        val value = src[key]
+        if (value != null) out[key] = value else out.remove(key)
+    }
+    return out.takeIf { it.isNotEmpty() }?.let { toJsonString(it) }
+}
+
+/**
+ * Progress may rewrite reading-state keys. META keys already on the book stay;
+ * a missing META key may still arrive from an older progress op.
+ */
+fun progressVariable(incoming: String?, existing: String?): String? {
+    if (incoming == null) return existing
+    if (!incoming.isJsonLike()) return incoming
+    val out = parseStringMap(incoming).toMutableMap()
+    val keep = parseStringMap(existing)
+    for (key in BOOK_META_KEYS) {
+        val value = keep[key]
+        if (value != null) out[key] = value
+    }
+    return out.takeIf { it.isNotEmpty() }?.let { toJsonString(it) }
+}
+
+/** Collapse two unpublished META ops for one book; later keys and chapters win. */
+fun mergeMetaOps(older: Op, newer: Op): Op = newer.copy(
+    variable = applyMetaKeys(older.variable, newer.variable) ?: newer.variable ?: older.variable,
+    chapters = newer.chapters ?: older.chapters,
+    card = newer.card ?: older.card,
+    bookId = newer.bookId ?: older.bookId,
+)
+
 private fun introduce(state: LibraryState, op: Op): Step {
     val card = op.card ?: return Step(state, "没有本地书")
     val id = card.id
@@ -381,7 +452,7 @@ private fun SnapBook.withProgress(op: Op) = copy(
     durChapterPos = op.pos,
     durChapterTitle = op.title,
     durChapterTime = op.time,
-    variable = op.variable ?: variable,
+    variable = progressVariable(op.variable, variable),
 )
 
 private fun BookCard.toBook() = SnapBook(

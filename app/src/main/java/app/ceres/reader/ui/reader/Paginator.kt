@@ -103,6 +103,17 @@ object Paginator {
         )
     }
 
+    /**
+     * Display prefix for [paragraph]. Empty when auto-indent is off or the stored
+     * line already starts with whitespace / ideographic space.
+     */
+    fun indentPrefix(paragraph: String, autoIndent: Boolean): String {
+        if (!autoIndent || paragraph.isEmpty()) return ""
+        val first = paragraph[0]
+        if (first == ' ' || first == '\t' || first == '\u3000' || first == '\u00A0') return ""
+        return INDENT
+    }
+
     /** Character offset of each paragraph start, matching [TextPage.startPos]. */
     fun paragraphOffsets(paragraphs: List<String>): IntArray {
         val out = IntArray(paragraphs.size)
@@ -117,6 +128,7 @@ object Paginator {
         reviewCounts: Map<Int, Int>,
         spec: PageSpec,
         s: ReaderSettings,
+        autoIndent: Boolean = true,
     ): List<TextPage> {
         val d = spec.density
         val m = metrics(spec, s)
@@ -152,6 +164,8 @@ object Paginator {
             val badgeWidth: Int,
             /** Review map key for the badge (0 = chapter total, else 1-based para). */
             val badgeTarget: Int = 0,
+            /** Display-only prefix length; progress offsets stay in stored paragraph coordinates. */
+            val indentChars: Int = 0,
         )
 
         val chapterTotal = reviewCounts[0] ?: 0
@@ -165,14 +179,15 @@ object Paginator {
             } else {
                 (reviewCounts[paraIndex] ?: 0) to paraIndex
             }
+            val indent = indentPrefix(p, autoIndent)
             if (count > 0) {
                 val label = if (count > 999) "999+" else count.toString()
                 val span = BadgeSpan(label, badgePaint, d, ink)
-                val text = SpannableString("$INDENT$p\uFFFC")
+                val text = SpannableString("$indent$p\uFFFC")
                 text.setSpan(span, text.length - 1, text.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                blocks.add(Block(build(text, bodyPaint, s.lineSpacing), i, span.width, badgeTarget))
+                blocks.add(Block(build(text, bodyPaint, s.lineSpacing), i, span.width, badgeTarget, indent.length))
             } else {
-                blocks.add(Block(build("$INDENT$p", bodyPaint, s.lineSpacing), i, 0))
+                blocks.add(Block(build("$indent$p", bodyPaint, s.lineSpacing), i, 0, indentChars = indent.length))
             }
         }
 
@@ -191,7 +206,7 @@ object Paginator {
 
         fun posOf(b: Block, line: Int): Int =
             if (b.paraIndex < 0) 0
-            else offsets[b.paraIndex] + (b.layout.getLineStart(line) - INDENT.length).coerceAtLeast(0)
+            else offsets[b.paraIndex] + (b.layout.getLineStart(line) - b.indentChars).coerceAtLeast(0)
 
         for ((bi, b) in blocks.withIndex()) {
             val layout = b.layout

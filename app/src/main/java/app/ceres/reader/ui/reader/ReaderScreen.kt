@@ -284,7 +284,7 @@ fun ReaderScreen(bookUrl: String, startIndex: Int?, onBack: () -> Unit) {
                 menu = false
                 vm.jump(i)
             }
-            Panel.Style -> StylePanel(onClose = { panel = Panel.None })
+            Panel.Style -> StylePanel(vm, onClose = { panel = Panel.None })
             Panel.None -> Unit
         }
         review?.let {
@@ -400,8 +400,9 @@ private fun TocPanel(vm: ReaderViewModel, current: Int, onClose: () -> Unit, onP
 }
 
 @Composable
-private fun StylePanel(onClose: () -> Unit) {
+private fun StylePanel(vm: ReaderViewModel, onClose: () -> Unit) {
     val s by AppGraph.settings.reader.collectAsState()
+    val autoIndent by vm.autoIndent.collectAsState()
     val update = AppGraph.settings::update
     Column(Modifier.fillMaxSize()) {
         Spacer(
@@ -432,6 +433,9 @@ private fun StylePanel(onClose: () -> Unit) {
                 Stepper("段距", "${s.paragraphSpacingDp}",
                     { update { it.copy(paragraphSpacingDp = (it.paragraphSpacingDp - 2).coerceAtLeast(0)) } },
                     { update { it.copy(paragraphSpacingDp = (it.paragraphSpacingDp + 2).coerceAtMost(48)) } })
+                SwitchRow("段首缩进", autoIndent, "只改这一本，同步后另一台相同") {
+                    v -> vm.setAutoIndent(v)
+                }
                 Stepper("左右边距", "${s.paddingHorizontalDp}",
                     { update { it.copy(paddingHorizontalDp = (it.paddingHorizontalDp - 4).coerceAtLeast(0)) } },
                     { update { it.copy(paddingHorizontalDp = (it.paddingHorizontalDp + 4).coerceAtMost(64)) } })

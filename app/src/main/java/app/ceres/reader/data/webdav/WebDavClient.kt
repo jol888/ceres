@@ -89,14 +89,14 @@ class WebDavClient(
     }
 
     /**
-     * Reported Content-Length via HEAD when possible; otherwise GET headers without reading the body
-     * when length is present. Falls back to downloading only if the server omits Content-Length.
+     * Uncompressed byte length via HEAD when possible; otherwise GET.
+     * Encoded Content-Length (gzip HEAD often reports the compressed size) is ignored.
      */
     fun probeLength(relative: String): Long? {
         val url = join(root, relative)
         request("HEAD", url).use { resp ->
             when (resp.code) {
-                200 -> resp.header("Content-Length")?.toLongOrNull()?.let { return it }
+                200 -> uncompressedLength(resp)?.let { return it }
                 404 -> return null
                 401, 403 -> throw WebDavException("WebDAV 认证失败 (${resp.code})")
                 else -> Unit // 405/501/etc. → GET fallback
@@ -105,7 +105,7 @@ class WebDavClient(
         return request("GET", url).use { resp ->
             when (resp.code) {
                 200 -> {
-                    val declared = resp.header("Content-Length")?.toLongOrNull()
+                    val declared = uncompressedLength(resp)
                     if (declared != null) {
                         resp.body.close()
                         declared
@@ -118,6 +118,12 @@ class WebDavClient(
                 else -> throw WebDavException("探测失败 HTTP ${resp.code}：$url")
             }
         }
+    }
+
+    private fun uncompressedLength(resp: okhttp3.Response): Long? {
+        val encoding = resp.header("Content-Encoding")?.trim().orEmpty()
+        if (encoding.isNotEmpty() && !encoding.equals("identity", ignoreCase = true)) return null
+        return resp.header("Content-Length")?.toLongOrNull()
     }
 
     /** HEAD/GET length with short retries — some DAV stacks lag right after PUT. */
@@ -193,6 +199,9 @@ class WebDavClient(
             .url(url)
             .method(method, body)
             .header("Authorization", auth)
+            // OkHttp adds Accept-Encoding: gzip by default. Cloudreve/nginx then gzip HEAD
+            // and report Content-Length of the compressed empty body (often 23).
+            .header("Accept-Encoding", "identity")
             .apply {
                 if (depth != null) header("Depth", depth.toString())
                 headers.forEach { (k, v) -> header(k, v) }

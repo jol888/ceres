@@ -23,6 +23,10 @@ interface RuleData {
 }
 
 const val LOCAL_ORIGIN = "local"
+const val VAR_AUTO_INDENT = "autoIndent"
+
+/** Missing key means on, matching the previous always-indent layout. */
+fun Book.autoIndentEnabled(): Boolean = getVariable(VAR_AUTO_INDENT) != "0"
 
 @Entity(tableName = "books")
 data class Book(
